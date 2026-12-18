@@ -7,12 +7,13 @@ def create_users_table():
             user_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             name TEXT,
             email TEXT UNIQUE,
-            password TEXT
+            password TEXT,
+            email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+            email_verified_at TIMESTAMPTZ
         )
     """)
     with engine.begin() as conn:
         conn.execute(query)
-    print("users table created")
 
 
 def create_resume_templates_table():
@@ -234,7 +235,54 @@ def alter_generated_resumes_add_pdf_data():
     """)
     with engine.begin() as conn:
         conn.execute(query)
-    print("generated_resumes.pdf_data column ensured")
+
+
+def alter_users_add_email_verification_columns():
+    queries = [
+        text("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE
+        """),
+        text("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ
+        """),
+    ]
+    with engine.begin() as conn:
+        for query in queries:
+            conn.execute(query)
+
+
+def create_auth_otps_table():
+    query = text("""
+        CREATE TABLE IF NOT EXISTS auth_otps (
+            otp_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id BIGINT REFERENCES users(user_id) ON DELETE CASCADE,
+            email TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            otp_hash TEXT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL,
+            consumed_at TIMESTAMPTZ,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            last_sent_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    indexes = [
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_auth_otps_email_purpose_created_at
+            ON auth_otps (email, purpose, created_at DESC)
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_auth_otps_active_lookup
+            ON auth_otps (email, purpose, expires_at)
+        """),
+    ]
+    with engine.begin() as conn:
+        conn.execute(query)
+        for index in indexes:
+            conn.execute(index)
 
 
 def create_resume_analysis_table():
@@ -335,4 +383,150 @@ def create_auth_sessions_table():
     """)
     with engine.begin() as conn:
         conn.execute(query)
-    print("auth_sessions table created")
+
+
+def create_credit_wallets_table():
+    """One cached wallet per user. The ledger, not this cache, is authoritative."""
+    query = text("""
+        CREATE TABLE IF NOT EXISTS credit_wallets (
+            user_id BIGINT PRIMARY KEY
+                REFERENCES users(user_id) ON DELETE CASCADE,
+            entitlement TEXT NOT NULL DEFAULT 'unlimited'
+                CHECK (entitlement IN ('unlimited', 'metered')),
+            available_credits INTEGER NOT NULL DEFAULT 0
+                CHECK (available_credits >= 0),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    backfill = text("""
+        INSERT INTO credit_wallets (user_id, entitlement, available_credits)
+        SELECT user_id, 'unlimited', 0 FROM users
+        ON CONFLICT (user_id) DO NOTHING
+    """)
+    with engine.begin() as conn:
+        conn.execute(query)
+        conn.execute(backfill)
+    print("credit_wallets table created")
+
+
+def create_credit_transactions_table():
+    """Append-only credit ledger. Never UPDATE or DELETE a row."""
+    table = text("""
+        CREATE TABLE IF NOT EXISTS credit_transactions (
+            transaction_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id BIGINT NOT NULL
+                REFERENCES credit_wallets(user_id) ON DELETE CASCADE,
+            operation TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            balance_after INTEGER,
+            entitlement TEXT NOT NULL,
+            reference_type TEXT,
+            reference_id BIGINT,
+            description TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    indexes = [
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_credit_transactions_user_created_at
+            ON credit_transactions (user_id, created_at DESC)
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_credit_transactions_reference
+            ON credit_transactions (reference_type, reference_id)
+        """),
+    ]
+    guard = text("""
+        CREATE OR REPLACE FUNCTION reject_credit_transaction_mutation()
+        RETURNS trigger AS $$
+        BEGIN
+            RAISE EXCEPTION 'credit_transactions is append-only';
+        END;
+        $$ LANGUAGE plpgsql
+    """)
+    drop_trigger = text("""
+        DROP TRIGGER IF EXISTS credit_transactions_append_only
+        ON credit_transactions
+    """)
+    create_trigger = text("""
+        CREATE TRIGGER credit_transactions_append_only
+        BEFORE UPDATE OR DELETE ON credit_transactions
+        FOR EACH ROW EXECUTE FUNCTION reject_credit_transaction_mutation()
+    """)
+    with engine.begin() as conn:
+        conn.execute(table)
+        for index in indexes:
+            conn.execute(index)
+        conn.execute(guard)
+        conn.execute(drop_trigger)
+        conn.execute(create_trigger)
+    print("credit_transactions table created")
+
+
+def create_ai_usage_events_table():
+    """Actual model usage and internal estimated cost for every AI operation."""
+    table = text("""
+        CREATE TABLE IF NOT EXISTS ai_usage_events (
+            usage_event_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+            operation TEXT NOT NULL,
+            model_id INTEGER REFERENCES llm_models(model_id),
+            model_name TEXT,
+            credit_transaction_id BIGINT
+                REFERENCES credit_transactions(transaction_id),
+            credit_amount INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            total_tokens INTEGER,
+            latency_ms INTEGER,
+            api_attempts INTEGER NOT NULL DEFAULT 1,
+            api_failures INTEGER NOT NULL DEFAULT 0,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            estimated_cost NUMERIC(12, 6),
+            truncated BOOLEAN NOT NULL DEFAULT FALSE,
+            status TEXT NOT NULL DEFAULT 'success',
+            error_message TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    indexes = [
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_ai_usage_events_user_created_at
+            ON ai_usage_events (user_id, created_at DESC)
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_ai_usage_events_operation_created_at
+            ON ai_usage_events (operation, created_at DESC)
+        """),
+    ]
+    with engine.begin() as conn:
+        conn.execute(table)
+        for index in indexes:
+            conn.execute(index)
+    print("ai_usage_events table created")
+
+
+def create_credit_wallet_user_trigger():
+    """New users inherit the configured default entitlement automatically."""
+    guard = text("""
+        CREATE OR REPLACE FUNCTION ensure_user_credit_wallet()
+        RETURNS trigger AS $$
+        BEGIN
+            INSERT INTO credit_wallets (user_id, entitlement, available_credits)
+            VALUES (NEW.user_id, 'unlimited', 0)
+            ON CONFLICT (user_id) DO NOTHING;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+    """)
+    drop_trigger = text("DROP TRIGGER IF EXISTS users_credit_wallet ON users")
+    create_trigger = text("""
+        CREATE TRIGGER users_credit_wallet
+        AFTER INSERT ON users
+        FOR EACH ROW EXECUTE FUNCTION ensure_user_credit_wallet()
+    """)
+    with engine.begin() as conn:
+        conn.execute(guard)
+        conn.execute(drop_trigger)
+        conn.execute(create_trigger)

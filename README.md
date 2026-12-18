@@ -22,7 +22,7 @@ The project ships three interfaces plus one experimentation workflow:
 - **Job Description Matching** - `analysis_match_score` + dedicated resume-vs-JD feedback
 - **11 Resume Templates** - Pick from `template_1` .. `template_11` when rewriting, with preview images
 - **Locked LaTeX Format** - Predefined preamble, macros, header per template; only the body is rewritten; `assemble()` re-attaches the real locked top
-- **PDF Compilation & Storage** - Rewritten LaTeX is compiled to PDF via `pdflatex`; the bytes are persisted in PostgreSQL (`generated_resumes.pdf_data`) and served via `GET /generated-resumes/{id}/pdf`
+- **PDF Compilation & Storage** - Rewritten LaTeX is compiled to PDF via `pdflatex`; the bytes are persisted in PostgreSQL (`generated_resumes.pdf_data`) and served via `GET /generated-rewrites/{new_resume_id}/pdf`
 - **User Auth** - Register / login with hashed passwords (argon2 via pwdlib) + JWT access/refresh tokens
 - **Database Persistence** - SQLAlchemy engine over 16 tables (users, resumes, analyses, feedback items, generated resumes, auth sessions, ...)
 
@@ -33,7 +33,7 @@ The project ships three interfaces plus one experimentation workflow:
    │  React UI (frontend/)      │        │        FastAPI (app.py)                  │
    │  pages → hooks → api       │ ─────▶ │  /add/user  /login/user  /my/profile    │
    │  axios + Bearer token      │  HTTP  │  /analyze_resume  /rewrite_resume       │
-   └────────────────────────────┘        │  /templates  /generated-resumes/{id}/pdf │
+   └────────────────────────────┘        │  /templates  /generated-rewrites/{id}/pdf │
                                          │  + StaticFiles(frontend/dist) at "/"     │
                                          └───────────┬─────────────────────────────┘
                                                      │
@@ -60,7 +60,7 @@ and ephemeral hosts; the page-1 thumbnail goes to Cloudinary:
 rewrite → pdflatex (temp dir) ─┬─▶ generated_resumes.pdf_data   (PostgreSQL BYTEA)
                                └─▶ page-1 PNG → Cloudinary       (preview_img_url)
 
-GET /generated-resumes/{id}/pdf  →  Response(bytes)  ·  owner-checked, 404 if none
+GET /generated-rewrites/{id}/pdf →  Response(bytes)  ·  owner-checked, 404 if none
 ```
 
 Intermediates (`.tex` / `.pdf` / `.png`) live in the OS temp directory — not the
@@ -237,11 +237,11 @@ src/
 
 The layering is strict: **pages → hooks → api**. `src/types/index.ts` must stay
 in sync with the response shapes documented above — it is the only guard against
-a contract drift like the one that produced
-`GET /generated-resumes/undefined/pdf`.
+a contract drift like passing a source id to the generated-PDF route.
 
 Auth tokens live in `localStorage` (`access_token`, `refresh_token`) and are
-attached by the axios request interceptor; a 401 clears them automatically.
+attached by the axios request interceptor; a 401 is retried once after a refresh
+and clears the tokens only if that refresh fails.
 
 ### 3. Run the local CLI
 
@@ -303,7 +303,8 @@ All resume endpoints require a Bearer token obtained via login.
 |--------|------|------|-------------|
 | `POST` | `/analyze_resume` | Bearer | Multipart: `file` (PDF) + `job_description` (form) → analysis |
 | `POST` | `/rewrite_resume` | Bearer | Multipart: `file`, `job_description`, `template_id` → analysis + compiled PDF |
-| `GET` | `/generated-resumes/{resume_id}/pdf` | Bearer | Serves the compiled PDF bytes from `generated_resumes.pdf_data` (owner-checked) |
+| `GET` | `/generated-rewrites/{new_resume_id}/pdf` | Bearer | Serves one generated PDF from `generated_resumes.pdf_data` (owner-checked) |
+| `GET` | `/generated-resumes/{resume_id}/pdf` | Bearer | Deprecated alias: newest render for a source resume |
 | `GET` | `/templates` | - | `[{template_id, preview_img, name}]` for the rewrite picker |
 
 > The form field is **`template_id`**, not `resume_format`. `resume_format` is the
@@ -313,26 +314,32 @@ All resume endpoints require a Bearer token obtained via login.
 Both resume endpoints:
 
 1. Save the upload to a temp file and extract text via `pypdf`
-2. Store the resume row (`database/operations/upload_resume.py`) → `resume_id`
-3. Run the LangGraph workflow via `api/controllers/resume.py`
-4. Persist the analysis (`database/operations/resume_analysis.py`)
-5. Rewrite additionally saves the generated LaTeX and the compiled PDF bytes (`database/operations/generate_resume.py`) — compiling to a temp dir first, then persisting the bytes in `generated_resumes.pdf_data`
+2. Run the LangGraph workflow via `api/controllers/resume.py`
+3. Persist the resume and analysis rows in one transaction
+   (`database/operations/resume_flow.py`). Nothing is stored when the workflow
+   fails.
+4. Rewrite additionally compiles to a uniquely named temp PDF, uploads a unique
+   preview image, then persists the LaTeX and PDF bytes in the **same**
+   transaction as the resume and analysis rows.
 
 > If `job_description` is empty, the route substitutes a default prompt to tailor the resume to the job market.
 
 ### Response shapes
 
-`/analyze_resume` and `/rewrite_resume` share a response body; rewrite adds one field.
+`/analyze_resume` and `/rewrite_resume` share the analysis fields; rewrite adds
+`new_resume_id`, `pdf_url`, and `preview_img_url`.
 
 ```jsonc
 {
-  "resume_id": 12,                    // the uploaded resume; also the PDF path segment
+  "resume_id": 12,                    // source resume row
   "ats_score": 88,
   "feedback": "...",
   "suggestions": "...",
   "job_vs_resume_analysis": "...",    // a STRING of prose — NOT an object
   "analysis_match_score": 69,         // top-level sibling, NOT nested
-  "pdf_url": "/generated-resumes/12/pdf"   // rewrite only
+  "new_resume_id": 34,                // rewrite only: generated row id
+  "pdf_url": "/generated-rewrites/34/pdf",   // rewrite only
+  "preview_img_url": "https://..."           // rewrite only
 }
 ```
 
@@ -343,10 +350,9 @@ Both resume endpoints:
 > before it reaches HTTP. Consumers that treat the analysis as an object get
 > `undefined` for both the score and the feedback text.
 
-`/rewrite_resume` also returns `pdf_url`, the server's own pointer to the
-compiled file. Prefer it over rebuilding the path from `resume_id` — if
-`resume_id` is ever renamed or omitted, a frontend that reconstructs the URL
-silently requests `/generated-resumes/undefined/pdf` and gets a 422.
+`/rewrite_resume` also returns `pdf_url`, the server's pointer to the exact
+generated row. Pass `new_resume_id` to the download API; passing `resume_id`
+resolves to a different source lookup and can download the wrong PDF.
 
 ### Known gap
 
@@ -401,7 +407,7 @@ project/
 │   └── routes/
 │       ├── auth.py                # POST /add/user, /login/user, GET /my/profile
 │       └── resume.py              # POST /analyze_resume, /rewrite_resume,
-│                                 # GET /templates, GET /generated-resumes/{id}/pdf
+│                                 # GET /templates, /generated-rewrites/{id}/pdf
 ├── data/
 │   ├── __init__.py
 │   ├── guidelines.py              # Strict analysis / ATS optimization guidelines

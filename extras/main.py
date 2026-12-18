@@ -1,4 +1,5 @@
 import sys
+import uuid
 from pathlib import Path
 
 # Moved to extras/. Put the project root on sys.path so the absolute imports
@@ -37,7 +38,11 @@ def main():
         # print("="*15," [latext_code] ","="*20)
         # print(output["rewritten_resume"])
 
-        final_pdf = generate_pdf_from_latex(output["rewritten_resume"],data["file_name"])
+        final_pdf = generate_pdf_from_latex(
+            output["rewritten_resume"],
+            data["file_name"],
+            artifact_id=uuid.uuid4().hex,
+        )
         print(f"PDF generated: {final_pdf}")
         print("-" * 30)
         print("resume rewrite done")
