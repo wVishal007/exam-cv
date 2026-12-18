@@ -1,25 +1,21 @@
-from dotenv import load_dotenv
-import os
-
-load_dotenv()
+"""Cloudinary SDK configuration sourced from the centralized settings."""
 
 import cloudinary
 
-cloudinary.config( 
-  cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME"), 
-  api_key = os.getenv("CLOUDINARY_API_KEY"), 
-  api_secret = os.getenv("CLOUDINARY_API_SECRET"),
-#   secure_distribution = "mydomain.com",
-#   upload_prefix = "myprefix"
-)
-import cloudinary.uploader
-import cloudinary.api
-from cloudinary import CloudinaryImage
+from config.settings import settings
 
-#--reference--
-# cloudinary.uploader.upload("dog.mp4", 
-#   asset_folder = "pets", 
-#   public_id = "my_dog",
-#   overwrite = True, 
-#   notification_url = "https://mysite.example.com/notify_endpoint", 
-#   resource_type = "video")
+
+def configure_cloudinary() -> None:
+    """Apply the configured credentials to the process-wide Cloudinary SDK."""
+    if settings.CLOUDINARY_URL:
+        cloudinary.config(cloudinary_url=settings.CLOUDINARY_URL)
+        return
+
+    cloudinary.config(
+        cloud_name=settings.CLOUDINARY_CLOUD_NAME,
+        api_key=settings.CLOUDINARY_API_KEY,
+        api_secret=settings.CLOUDINARY_API_SECRET,
+    )
+
+
+configure_cloudinary()

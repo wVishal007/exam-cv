@@ -177,23 +177,23 @@ Same prefix, then the rewrite branch (`api/routes/resume.py:70-156`):
    source of a recurring confusion: the field is `template_id`, the state key is
    `resume_format`.
 2. The graph runs both nodes and returns `latex_code`.
-3. `generate_pdf_from_latex(...)` compiles the LaTeX to
-   `{tempfile.gettempdir()}/output/resumes/resume_{resume_id}.pdf`
-   (`utils/latex_compiler.py:14`).
-4. `generate_pdf_preview(...)` renders page 1 to a PNG with PyMuPDF
-   (`utils/pdf_preview.py:12`).
-5. `upload_resume_preview(...)` uploads that PNG to Cloudinary and returns a
-   secure URL (`utils/cloudinary_upload.py:4`).
-6. `save_generated_resume(...)` inserts a **single** row carrying the LaTeX, the
-   Cloudinary `preview_img_url`, and the compiled PDF bytes (`pdf_data`) —
-   `api/routes/resume.py:133` reads them with `Path(pdf_path).read_bytes()`.
-7. Response adds `pdf_url` (`/generated-resumes/{resume_id}/pdf`),
+3. A random `artifact_id` names the scratch PDF, TeX source, preview PNG, and
+   Cloudinary `public_id`, so retries and concurrent requests cannot overwrite
+   each other. `generate_pdf_from_latex(...)` compiles with a hard timeout.
+4. `generate_pdf_preview(...)` renders page 1 to a PNG with PyMuPDF.
+5. `upload_resume_preview(...)` uploads that PNG under the unique public id and
+   returns a secure URL.
+6. `save_rewrite_result(...)` inserts the `resumes`, `resume_analysis`, and
+   `generated_resumes` rows in **one transaction**. Nothing is persisted when
+   any earlier artifact step fails.
+7. Response adds `pdf_url` (`/generated-rewrites/{new_resume_id}/pdf`),
    `preview_img_url`, and `new_resume_id`.
 
-### 4.3 `GET /generated-resumes/{resume_id}/pdf`
+### 4.3 `GET /generated-rewrites/{new_resume_id}/pdf`
 
-`api/routes/resume.py:171`. Loads `generated_resumes.pdf_data` from PostgreSQL
-(joining `resumes` to confirm the row belongs to the authenticated `user_id`)
+`get_generated_rewrite_pdf_route` loads `generated_resumes.pdf_data` from
+PostgreSQL (joining `resumes` to confirm the row belongs to the authenticated
+`user_id`)
 and returns it as a `Response` with `Content-Disposition: attachment`, or 404s.
 It reads **durable database storage**, not the local filesystem — so it survives
 ephemeral, multi-instance hosts ([§12](#12-runtime-infrastructure-assumptions)).
@@ -214,7 +214,8 @@ See [§6](#6-auth-and-session-model).
 | GET | `/my/profile` | Bearer | `api/routes/auth.py:27` | — (returns `{user_id}` only) |
 | POST | `/analyze_resume` | Bearer | `api/routes/resume.py:24` | `resumes`, `resume_analysis` |
 | POST | `/rewrite_resume` | Bearer | `api/routes/resume.py:71` | `resumes`, `resume_analysis`, `generated_resumes` (incl. `pdf_data`) |
-| GET | `/generated-resumes/{id}/pdf` | Bearer | `api/routes/resume.py:171` | — (reads `generated_resumes.pdf_data`) |
+| GET | `/generated-rewrites/{new_resume_id}/pdf` | Bearer | `get_generated_rewrite_pdf_route` | — (reads the exact `generated_resumes.pdf_data`) |
+| GET | `/generated-resumes/{resume_id}/pdf` | Bearer | `get_generated_resume_pdf_route` | deprecated alias: newest render for a source resume |
 | GET | `/templates` | — | `api/routes/resume.py:196` | — |
 | GET | `/analysis-history` | Bearer | `api/routes/resume.py:159` | — |
 | GET | `/rewrite-history` | Bearer | `api/routes/resume.py:166` | — |
@@ -418,25 +419,22 @@ flowchart LR
     Out --> Preview["utils/pdf_preview.py<br/>fitz page 1 -> PNG"]
     Preview --> Cloud["utils/cloudinary_upload.py<br/>secure_url"]
     Out --> Store["generated_resumes.pdf_data<br/>(PostgreSQL BYTEA)"]
-    Store --> Serve["GET /generated-resumes/ID/pdf<br/>Response(bytes)"]
+    Store --> Serve["GET /generated-rewrites/ID/pdf<br/>Response(bytes)"]
 ```
 
-- `generate_pdf_from_latex` (`utils/latex_compiler.py:7`) writes the `.tex` into a
-  fresh `tempfile.mkdtemp()`, runs
-  `pdflatex -interaction=nonstopmode -halt-on-error` with `cwd=temp_dir`, and on
-  success copies both `.pdf` and `.tex` to the system temp dir
-  (`Path(tempfile.gettempdir())/output/resumes/`, `:14`). Failure raises
-  `RuntimeError` with captured stdout/stderr.
+- `generate_pdf_from_latex` writes the `.tex` into a fresh `tempfile.mkdtemp()`,
+  runs `pdflatex -interaction=nonstopmode -halt-on-error` with `cwd=temp_dir` and
+  a 120-second timeout, then copies uniquely named `.pdf` and `.tex` files to the
+  system temp dir. Failure raises `RuntimeError` with captured stdout/stderr.
 - `generate_pdf_preview` (`utils/pdf_preview.py:6`) opens the PDF with PyMuPDF
   (`import fitz`), renders page 1 at 1.5× to a PNG under the system temp dir
   (`Path(tempfile.gettempdir())/output/resume-previews/`, `:12`).
-- `upload_resume_preview` (`utils/cloudinary_upload.py:4`) uploads that PNG.
-  **`config/cloudinary.py` (which calls `cloudinary.config(...)`) is never
-  imported**, so the SDK relies on the `CLOUDINARY_URL` environment variable;
-  the `CLOUDINARY_*` names are not in `.env.example`.
-- `save_generated_resume` (`database/operations/generate_resume.py:4`) persists
-  the compiled bytes in `generated_resumes.pdf_data`, read back with
-  `Path(pdf_path).read_bytes()` (`api/routes/resume.py:133`).
+- `upload_resume_preview` uploads the PNG under a request-unique `public_id`.
+  `config/cloudinary.py` is imported at module load and configures the SDK from
+  `CLOUDINARY_URL` or the three `CLOUDINARY_*` values.
+- `save_rewrite_result` (`database/operations/resume_flow.py`) persists the
+  compiled bytes in `generated_resumes.pdf_data` in the same transaction as the
+  resume and analysis rows.
 
 Intermediates now live in the system temp directory (not `Path.cwd()`), so the
 pipeline only needs a writable scratch dir. Durability is split in two: the
@@ -526,14 +524,15 @@ deployment assessment is maintained separately.
 ## 13. Configuration
 
 `config/settings.py` centralizes configuration with `pydantic-settings`,
-reading `.env` (also via `load_dotenv()` in `app.py:10` and
-`config/cloudinary.py:4`). Keys: `GOOGLE_API_KEY`, `MISTRAL_API_KEY`,
+reading `backend/.env`. Keys: `GOOGLE_API_KEY`, `MISTRAL_API_KEY`,
 `NVIDIA_API_KEY`, `DATABASE_URL`, `JWT_SECRET_KEY`, `JWT_ALGORITHM`,
-`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`, `JWT_REFRESH_TOKEN_EXPIRE_DAYS`.
+`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`, `JWT_REFRESH_TOKEN_EXPIRE_DAYS`, and the
+Cloudinary settings `CLOUDINARY_URL` (preferred), `CLOUDINARY_CLOUD_NAME`,
+`CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
 
-`Settings` mirrors the API/JWT keys into `os.environ` (`:32-40`) so the
-LangChain providers pick them up. `.env.example` documents only the three LLM
-keys — it omits `JWT_SECRET_KEY`, `DATABASE_URL`, and the Cloudinary variables.
+`Settings` mirrors the LLM/JWT keys and `CLOUDINARY_URL` into `os.environ` so
+LangChain and the Cloudinary SDK pick them up. `config/cloudinary.py` configures
+the SDK from those settings, and `.env.example` documents all of them.
 
 CORS is configured in `app.py:18-30` from `CORS_ORIGINS` (comma-separated). With
 `allow_credentials=True`, an explicit origin list is required; `*` will not
@@ -554,8 +553,8 @@ The SPA is served by an unconditional
   (`api/controllers/resume.py:22`); `rewrite_resume` re-raises. Auth controllers
   catch broadly and return `{success: False}` messages rather than raising
   `HTTPException`.
-- **Unused refresh flow.** `refresh_access_token` / `logout` are implemented but
-  unreachable; there is no `/refresh` or `/logout` route.
+- **Refresh flow is routed.** `/auth/refresh` and `/auth/logout` are implemented;
+  the frontend axios interceptor retries a 401 once after a refresh.
 - **Dead code (now in `extras/`).** `extras/data/format.py` still holds a legacy
   `assemble(model_output)` with baked-in identity and is imported nowhere.
   `extras/database/operations/candidate_profile.py` is an empty stub and
@@ -578,7 +577,8 @@ The SPA is served by an unconditional
 | `extras/main.py` | CLI: file dialog → workflow → print/compile (relocated) |
 | `extras/local_workflow.py` | Single-file experimental copy of the graph (relocated) |
 | `config/settings.py` | Centralized typed settings |
-| `config/cloudinary.py` | Cloudinary config (never imported) |
+| `config/cloudinary.py` | Cloudinary SDK config from centralized settings |
+| `database/operations/resume_flow.py` | atomic analyze/rewrite persistence |
 | `api/routes/auth.py` | `/add/user`, `/login/user`, `/my/profile` |
 | `api/routes/resume.py` | resume analysis/rewrite/templates/PDF/history routes |
 | `api/controllers/auth.py` | registration, login, JWT guard, refresh, logout |
