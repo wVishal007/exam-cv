@@ -7,8 +7,8 @@ from typing import List, Optional, Tuple
 from enum import Enum as PyEnum
 
 from database.db import engine, text
-from app.models.job_search import JobBoard, JobType, SearchFrequency
-from app.scrapers import get_all_scrapers
+from job_finder.models.job_search import JobBoard, JobType, SearchFrequency
+from job_finder.scrapers import get_all_scrapers
 
 logger = logging.getLogger(__name__)
 

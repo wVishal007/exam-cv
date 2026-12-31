@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from typing import Optional
 
 from api.routes.auth import get_current_user
-from app.services.job_search import (
+from job_finder.services.job_search import (
     create_job_search,
     get_job_search,
     get_user_job_searches,
@@ -12,7 +12,7 @@ from app.services.job_search import (
     get_job_listing,
     run_scraper_now,
 )
-from app.models.job_search import JobBoard, JobType, SearchFrequency
+from job_finder.models.job_search import JobBoard, JobType, SearchFrequency
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/job-searches", tags=["job-searches"])

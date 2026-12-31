@@ -4,8 +4,8 @@ from urllib.parse import urlencode, urljoin, urlparse, parse_qs
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from app.scrapers.base import BaseScraper, ScrapedJob, stable_job_id
-from app.models.job_search import JobBoard
+from job_finder.scrapers.base import BaseScraper, ScrapedJob, stable_job_id
+from job_finder.models.job_search import JobBoard
 
 
 class IndeedScraper(BaseScraper):

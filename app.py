@@ -13,7 +13,7 @@ from api.routes.auth import router as users_route
 from api.routes.chat import router as chat_route
 from api.routes.resume import router as resume_route
 from api.routes.job_search import router as job_search_route
-from app.services.job_search import run_all_searches
+from job_finder.services.job_search import run_all_searches
 from config.settings import settings
 from database.migrations.create_tables import create_all_tables
 

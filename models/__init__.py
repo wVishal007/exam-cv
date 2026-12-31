@@ -1,4 +1,4 @@
-from app.models.job_search import (
+from job_finder.models.job_search import (
     JobSearch,
     JobListing,
     JobBoard,

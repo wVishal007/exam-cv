@@ -6,7 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy import Enum as SQLEnum
 
-from app.db.session import Base
+from job_finder.db.session import Base
 
 
 class JobBoard(str, PyEnum):
