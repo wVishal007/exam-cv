@@ -1,10 +1,10 @@
 from typing import List
 
-from app.scrapers.base import BaseScraper, ScrapedJob
-from app.scrapers.indeed import IndeedScraper
-from app.scrapers.glassdoor import GlassdoorScraper
-from app.scrapers.wellfound import WellfoundScraper
-from app.models.job_search import JobBoard
+from job_finder.scrapers.base import BaseScraper, ScrapedJob
+from job_finder.scrapers.indeed import IndeedScraper
+from job_finder.scrapers.glassdoor import GlassdoorScraper
+from job_finder.scrapers.wellfound import WellfoundScraper
+from job_finder.models.job_search import JobBoard
 
 SCRAPER_REGISTRY = {
     JobBoard.INDEED: IndeedScraper,

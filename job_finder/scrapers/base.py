@@ -13,7 +13,7 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 from tenacity import retry, stop_after_attempt, wait_exponential_jitter, retry_if_exception_type
 
 from config.settings import settings
-from app.models.job_search import JobBoard
+from job_finder.models.job_search import JobBoard
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +216,7 @@ class BaseScraper(ABC):
 
     def to_job_model(self, scraped: ScrapedJob, search_id: Optional[int] = None):
         """Convert ScrapedJob to SQLAlchemy Job model."""
-        from app.models.job_search import JobListing, JobBoard
+        from job_finder.models.job_search import JobListing, JobBoard
         return JobListing(
             search_id=search_id,
             board=self.board,
