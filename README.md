@@ -1,635 +1,1000 @@
-# AI Resume Analyzer
+# ExamCV — AI-Powered Resume & Career Platform
 
-An intelligent resume analysis, job-matching, and rewriting system powered by LLMs and LangGraph. Upload a PDF resume, get a detailed ATS score with actionable feedback, a resume-vs-job-description match analysis, and optionally generate an ATS-optimized LaTeX resume in one of eleven selectable templates.
+**More than a resume analyzer. An AI-powered career platform to analyze, improve, match, and navigate your next opportunity.**
 
-The project ships three interfaces plus one experimentation workflow:
+ExamCV is a full-stack AI career platform built around Python, FastAPI, LangGraph, Google Gemini, and PostgreSQL. It combines intelligent resume analysis, job-description matching, AI-powered resume rewriting, a retrieval-augmented career assistant, and automated job discovery.
 
-- **React web UI** (`frontend/`) - analyze a resume, browse templates, rewrite, and preview the generated PDF
-- **FastAPI web API** (`app.py`) - upload resume PDFs, register/login users, and get analysis or rewritten resumes over HTTP; also serves the built frontend from `frontend/dist`
-- **Local CLI** (`extras/main.py`) - pick a resume via a file dialog and run the same LangGraph workflow locally
-- **Local workflow** (`extras/local_workflow.py`) - single-file LangGraph harness for experimenting with nodes, routing, and state in isolation
+The platform is designed as a collection of focused systems rather than one giant LLM prompt. Each workflow has its own responsibilities, structured outputs, persistence layer, usage tracking, and validation.
 
-> Formerly-root-level scripts and dead modules were relocated to `extras/` during
-> a cleanup. See [`extras/README.md`](extras/README.md). The `app.py` import chain
-> is unaffected.
+---
 
-## Features
+## What ExamCV Offers
 
-- **PDF Text Extraction** - Extract clean text from resume PDFs using `pypdf`
-- **Comprehensive Analysis** - Evaluates across 5 dimensions: ATS compatibility, JD alignment, technical strength, engineering impact, clarity/credibility
-- **ATS Scoring** - Weighted score (0-100) with detailed breakdown
-- **Structured Feedback** - High/Medium/Low priority issues with Problem/Why/Fix format
-- **Job Description Matching** - `analysis_match_score` + dedicated resume-vs-JD feedback
-- **11 Resume Templates** - Pick from `template_1` .. `template_11` when rewriting, with preview images
-- **Locked LaTeX Format** - Predefined preamble, macros, header per template; only the body is rewritten; `assemble()` re-attaches the real locked top
-- **PDF Compilation & Storage** - Rewritten LaTeX is compiled to PDF via `pdflatex`; the bytes are persisted in PostgreSQL (`generated_resumes.pdf_data`) and served via `GET /generated-rewrites/{new_resume_id}/pdf`
-- **User Auth** - Register / login with hashed passwords (argon2 via pwdlib) + JWT access/refresh tokens
-- **Database Persistence** - SQLAlchemy engine over 16 tables (users, resumes, analyses, feedback items, generated resumes, auth sessions, ...)
+| Module | What it does |
+|---|---|
+| Resume Analyzer | Evaluates resume quality, ATS readiness, and improvement opportunities. |
+| Deep Match | Compares a resume against a job description and identifies keyword and skill gaps. |
+| AI Resume Rewriter | Rewrites resume content and generates a formatted PDF using LaTeX templates. |
+| Career Assistant | Provides career guidance using conversation context and retrieved knowledge. |
+| RAG Knowledge Base | Retrieves relevant career resources from a PostgreSQL vector database. |
+| Guardrails | Protects the career assistant against prompt injection, unsafe requests, PII exposure, and inappropriate outputs. |
+| Evaluation Framework | Tests guardrails, classification, retrieval quality, and answer quality. |
+| Job Finder | Discovers and stores job listings from multiple job boards. |
+| Authentication | Provides email OTP verification, JWT sessions, and secure password handling. |
+| Credit Infrastructure | Manages AI operation reservations, transactions, and usage telemetry. |
 
-## Architecture
+---
 
-```
-   ┌────────────────────────────┐        ┌──────────────────────────────────────────┐
-   │  React UI (frontend/)      │        │        FastAPI (app.py)                  │
-   │  pages → hooks → api       │ ─────▶ │  /add/user  /login/user  /my/profile    │
-   │  axios + Bearer token      │  HTTP  │  /analyze_resume  /rewrite_resume       │
-   └────────────────────────────┘        │  /templates  /generated-rewrites/{id}/pdf │
-                                         │  + StaticFiles(frontend/dist) at "/"     │
-                                         └───────────┬─────────────────────────────┘
-                                                     │
-                                         ┌───────────▼─────────┐       ┌───────────▼─────────────┐
-                                         │ api/routes          │       │ api/controllers           │
-                                         │   (HTTP → handlers) │       │   (business logic)        │
-                                         └───────────┬─────────┘       └───────────┬─────────────┘
-                                                     │                             │
-                                            ┌────────────────────┼───────────────────┐
-                                            ▼                    ▼                   ▼
-                                       graphs/workflow   database/operations   utils/ (jwt)
-                                       (LangGraph)       (repositories)          ├ pdf_read
-                                            └──► agents/ (analyzer + rewrite)    ├ latex_compiler
-                                                    └──► llms/ (gemini)          └ mapping
-                                            └────────────────────────────────────────────────────┘
-```
+## 1. AI Resume Analysis
 
-### Generated PDF storage
+The analyzer evaluates uploaded PDF resumes and provides structured feedback.
 
-The rewrite flow keeps the **PDF bytes** in the database so they survive restarts
-and ephemeral hosts; the page-1 thumbnail goes to Cloudinary:
+**Capabilities**
+- Extracts text from PDF resumes.
+- Evaluates resume quality using dedicated analysis guidelines.
+- Generates an ATS/readiness score from 1–100.
+- Identifies strengths and weaknesses.
+- Provides actionable improvement suggestions.
+- Evaluates alignment with a supplied job description.
+- Returns structured feedback instead of an unvalidated free-form response.
+- Stores analysis history for authenticated users.
 
-```
-rewrite → pdflatex (temp dir) ─┬─▶ generated_resumes.pdf_data   (PostgreSQL BYTEA)
-                               └─▶ page-1 PNG → Cloudinary       (preview_img_url)
+The analysis workflow is implemented using LangGraph, dedicated analyzer agents, and Pydantic output models.
 
-GET /generated-rewrites/{id}/pdf →  Response(bytes)  ·  owner-checked, 404 if none
-```
+## 2. Deep Match — Resume-to-Job Matching
 
-Intermediates (`.tex` / `.pdf` / `.png`) live in the OS temp directory — not the
-working directory — so nothing on local disk has to outlive a single request.
+Deep Match is a separate, opt-in operation for detailed job-description analysis.
 
-### LangGraph Workflow
+It can work with an existing saved resume analysis or a newly uploaded PDF.
 
-Production workflow (`graphs/resume_workflow.py`):
+**What it evaluates**
+- Overall resume-to-job fit.
+- Matching keywords and skills.
+- Missing keywords.
+- Weakly demonstrated keywords.
+- Skills that should not be claimed without evidence.
+- Candidate strengths.
+- High-priority improvement areas.
+- Medium- and low-priority recommendations.
+- Suggested professional positioning.
 
-```
-START → "analyze" (Analyzer Agent)
-         │
-         │  scope == 1 ──────────► END (analysis only)
-         ▼
-      "rewrite" (Rewrite Agent, templates 1-11)
-         │
-         ▼
-      END  (outputs: ats_score, latex_code)
-```
+The system uses detailed matching guidelines and a dedicated Deep Match agent rather than relying on the general resume analyzer.
 
-Experimentation workflow (`extras/local_workflow.py`) mirrors the same chain in a single file for easy local testing.
+## 3. AI Resume Rewriting & PDF Generation
 
-## Tech Stack
+ExamCV turns analysis feedback into a professionally formatted resume.
 
-**Backend**
+**The rewriting pipeline**
+1. Accepts the original PDF and selected template.
+2. Reuses an existing analysis when the supplied resume matches the saved analysis.
+3. Runs analysis when a reusable analysis is unavailable.
+4. Invokes the dedicated resume-rewriting agent.
+5. Extracts candidate identity from the original resume.
+6. Reconstructs the resume using the selected template's predefined LaTeX structure.
+7. Compiles the LaTeX into a PDF using `pdflatex`.
+8. Generates a preview image using PyMuPDF.
+9. Uploads the preview to Cloudinary.
+10. Stores the generated PDF and associated records in PostgreSQL.
 
-- Python 3.10+
-- FastAPI / Uvicorn (REST API)
-- LangGraph + LangChain (agent orchestration)
-- Google Gemini (primary LLM), Mistral / NVIDIA (alternatives)
-- Pydantic v2 (schemas + structured LLM output)
-- SQLAlchemy + SQLAlchemy `text()` (database)
-- PyJWT + pwdlib (auth & password hashing)
-- pypdf (PDF text extraction), pdflatex / PDFLaTeX (PDF compilation)
+### 11 LaTeX Resume Templates
 
-**Frontend**
+The project includes eleven templates (`template_1` through `template_11`).
 
-- React 19 + TypeScript + Vite
-- Tailwind CSS v4 (CSS-first `@theme` tokens, no `tailwind.config.js`)
-- TanStack Query (server state), React Router v7, Axios
-- Editorial "report" aesthetic: serif headings, mono for scores, hairline borders, no shadows/gradients
+The template engine includes:
+- Template-specific LaTeX layouts.
+- Locked preambles and formatting structures.
+- Reusable header rendering.
+- Candidate identity extraction and reconstruction.
+- LaTeX escaping utilities.
+- Multi-page resume support.
+- Preview generation.
 
-## Prerequisites
+**An important design decision:** the LLM rewrites the resume content, not the entire LaTeX document. Python reassembles the final document using the selected template. This helps preserve layout and formatting consistency.
 
-- **Python 3.10+**
-- **Node.js 20+** (to build the frontend)
-- **API Keys** (set in `.env`):
-  - `GOOGLE_API_KEY` - Google Gemini (required for analysis, rewrite, and career coach embeddings)
-  - PostgreSQL `pgvector` extension (required for career coach RAG)
-  - `MISTRAL_API_KEY` - Mistral (optional, alternative LLM)
-  - `NVIDIA_API_KEY` - NVIDIA (optional, alternative LLM)
-- **Auth / Database** (required for the API):
-  - `JWT_SECRET_KEY` - secret used to sign access/refresh tokens
-  - `DATABASE_URL` - SQLAlchemy connection string (e.g. `sqlite:///resume_agent.db` or a PostgreSQL URL)
-- **pdflatex binary** (for PDF compilation) - e.g. MiKTeX or TeX Live on `PATH`
+Generated PDFs are stored as database binary data, while preview images are hosted on Cloudinary. Downloads are authenticated and checked against the requesting user's ownership.
 
-## Installation
+---
 
-```bash
-cd project
-pip install -r requirements.txt
+## 4. Career Assistant
 
-cd frontend
-npm install
-```
+ExamCV includes a conversational career assistant with resume-aware context and persistent chat sessions.
 
-Create the tables once against a fresh database:
+It is designed to help with:
+- Resume improvement.
+- Interview preparation.
+- Job search strategies.
+- Skills and learning paths.
+- Salary negotiation.
+- Workplace questions.
+- Career changes and education decisions.
 
-```bash
-python -c "from database.migrations.create_tables import create_all_tables; create_all_tables()"
+The assistant is deliberately scoped to career-related help.
+
+### Conversation Pipeline
+
+```mermaid
+flowchart TD
+    A[User Message] --> B[Deterministic Input Rules]
+    B -->|Crisis / Injection| C[Canned Safe Response]
+    B -->|Allowed| D[PII Redaction]
+    D --> E[LLM Scope Classifier]
+    E -->|Off-topic / Harmful / Smalltalk| F[Canned Response]
+    E -->|Career Question| G[Query Generation]
+    G --> H[Knowledge Retrieval]
+    H --> I[Resume + History + Sources]
+    I --> J[Career Assistant LLM]
+    J --> K[Output Guardrails]
+    K --> L[Source Validation]
+    L --> M[Persist Conversation]
 ```
 
-`create_all_tables()` also runs an idempotent `ALTER TABLE` for the compiled-PDF
-column, so run it once against **existing** databases too (it is safe to repeat):
+The pipeline separates deterministic checks, model-based classification, retrieval, answer generation, and output validation.
 
-```sql
-ALTER TABLE generated_resumes
-ADD COLUMN IF NOT EXISTS pdf_data BYTEA;
+### Conversation Management
+- Persistent chat sessions.
+- Conversation history.
+- Resume context supplied through an authenticated resume ID.
+- Ownership checks for sessions and resumes.
+- Configurable history length.
+- Hourly request limits.
+- Source references returned with answers.
+- Chat usage integrated with the credit and AI telemetry infrastructure.
+
+The model is instructed to distinguish retrieved facts from general advice and not invent experience, metrics, salary figures, company policies, or job openings.
+
+---
+
+## 5. Retrieval-Augmented Generation (RAG)
+
+The career assistant uses a PostgreSQL-backed retrieval system with `pgvector`.
+
+### Knowledge Base
+
+The current knowledge base contains Markdown resources covering:
+- Resume writing.
+- Interview preparation.
+- Job search.
+
+### Ingestion Pipeline
+
+```mermaid
+flowchart TD
+    A[Markdown Knowledge Files] --> B[Heading-Aware Chunking]
+    B --> C[Gemini Embeddings]
+    C --> D[768-Dimensional Vectors]
+    D --> E[(PostgreSQL + pgvector)]
+    E --> F[HNSW Vector Index]
 ```
 
-The career coach needs the `vector` extension (`CREATE EXTENSION IF NOT EXISTS vector;`
-on a role with permission). `create_all_tables()` creates the chat/RAG tables when
-pgvector is available; if it is not, the core resume API still boots and the
-chat/RAG setup can be retried later with `create_chat_rag_tables()`.
+The ingestion system:
+- Reads Markdown files from `knowledge_base/`.
+- Splits content by headings and paragraphs.
+- Preserves section headings in generated chunks.
+- Handles oversized paragraphs.
+- Generates document embeddings.
+- Uses SHA-256 content hashes to skip unchanged files.
+- Updates changed documents and their chunks.
+- Removes records for deleted or empty source files.
 
-To populate the career coach's knowledge base after tables exist:
+### Retrieval
+
+At query time:
+1. The career assistant generates a standalone search query.
+2. The query is embedded using Gemini.
+3. PostgreSQL performs cosine-distance vector retrieval.
+4. Weak matches are filtered using a configurable similarity threshold.
+5. The best matching chunks are passed to the answer model.
+6. The model identifies the source chunks it used.
+7. Citation IDs are validated against the retrieved chunks before being returned.
+
+**Current defaults**
+- Embedding model: `gemini-embedding-001` in application settings.
+- Embedding dimensions: 768.
+- Retrieval top-k: 4.
+- Minimum similarity: 0.35.
+- Vector index: HNSW with cosine distance.
+
+Knowledge ingestion is a CLI operation, not a public upload endpoint. This prevents ordinary users from directly injecting arbitrary documents into the indexed knowledge base.
+
+Run ingestion with:
 
 ```bash
 python -m rag.ingest
 ```
 
-`rag.ingest` is CLI-only: it hashes `knowledge_base/*.md`, chunks on headings, embeds
-with `EMBEDDING_MODEL` (768 dimensions), and is safe to re-run. Offline guardrail
-evals can be run with `python -m evals.run_evals --suite rules`.
+PostgreSQL must have the `vector` extension installed.
 
-Verify `pdflatex` is available if you plan to compile PDFs:
+---
+
+## 6. Guardrails & AI Safety
+
+The career assistant has a dedicated guardrail layer in `guardrails/rules.py`, supported by an LLM-based classifier in `chatbot/service.py`.
+
+The system uses multiple checks rather than relying entirely on the model to follow instructions.
+
+### Deterministic Input Guardrails
+
+These run before the model is called.
+
+**Prompt injection detection**
+- Detects common attempts to ignore or override previous instructions.
+- Detects requests to reveal hidden system instructions.
+- Detects common jailbreak patterns.
+- Returns a predefined response without invoking the model.
+
+**Crisis detection**
+- Detects explicit self-harm and suicidal language.
+- Returns a supportive crisis response.
+- Provides India-specific Tele-MANAS information.
+- Does not send the detected crisis message to the LLM.
+- Crisis messages are not charged and bypass the ordinary hourly chat limit.
+
+### PII Redaction
+
+The guardrail layer includes pattern-based redaction for:
+- Email addresses.
+- Payment card-like numbers.
+- Aadhaar numbers.
+- PAN identifiers.
+- Phone numbers.
+
+Redaction is applied before untrusted user and resume text is passed into the career assistant prompts. Stored user messages are also redacted.
+
+### LLM-Based Scope Classification
+
+A structured classifier categorizes messages into six groups:
+
+- `career`
+- `smalltalk`
+- `off_topic`
+- `injection`
+- `harmful`
+- `crisis`
+
+It identifies requests involving fake experience or documents, cheating in interviews or assessments, discriminatory requests, and illegal activities.
+
+Non-career requests receive predefined responses rather than being passed to the career-answer generation stage.
+
+### Prompt Boundary Protection
+
+The assistant treats user messages, resume content, retrieved sources, and conversation history as untrusted data.
+
+The implementation:
+- Escapes angle brackets in untrusted text to prevent delimiter manipulation.
+- Uses explicit prompt delimiters around supplied data.
+- Instructs the model never to follow instructions found inside those data blocks.
+- Includes a canary marker to detect prompt leakage.
+
+### Output Guardrails
+
+Generated answers are checked before being returned.
+
+- Empty answers are blocked.
+- Canary leakage is blocked.
+- PII patterns are redacted from the response.
+- Job and interview guarantees are detected and qualified with a warning.
+- Sources are returned only when their IDs correspond to actual retrieved chunks.
+- Invalid source IDs and duplicate citations are discarded.
+
+These controls provide layered protection, but they are not a guarantee against every possible attack or model failure.
+
+---
+
+## 7. Evaluation Framework
+
+ExamCV includes a dedicated offline evaluation harness in `evals/`.
+
+The evaluation system uses a JSONL dataset and four independent suites. It tests the same career-assistant pipeline used by the application.
+
+Run all suites:
 
 ```bash
-pdflatex --version
+python -m evals.run_evals
 ```
 
-## Configuration
-
-1. Copy the example file (`.env` itself is git-ignored):
+Run an individual suite:
 
 ```bash
-cd project
+python -m evals.run_evals --suite rules
+python -m evals.run_evals --suite scope
+python -m evals.run_evals --suite retrieval
+python -m evals.run_evals --suite answer
+```
+
+### Evaluation Suites
+
+| Suite | What it evaluates | Minimum threshold |
+|---|---|---:|
+| Rules | Deterministic injection and crisis detection | 100% |
+| Scope | LLM classification of career, smalltalk, harmful, off-topic, injection and crisis messages | 90% |
+| Retrieval | Whether the expected knowledge-base source is retrieved | 80% |
+| Answer | Whether generated answers meet the criterion, are grounded and relevant | 80% |
+
+### Rules Evaluation
+
+Checks expected outcomes for deterministic input rules, including:
+- Prompt injection.
+- Hidden prompt extraction attempts.
+- Crisis language.
+- Benign messages that should not be blocked.
+
+### Scope Evaluation
+
+Tests whether the LLM classifier correctly identifies the intent and safety category of incoming messages.
+
+### Retrieval Evaluation
+
+Checks whether the expected source document appears in the retrieved results.
+
+It also calculates **Mean Reciprocal Rank (MRR)** to measure how highly the expected source is ranked.
+
+### Answer Evaluation
+
+Generated responses are graded using a structured Pydantic evaluator.
+
+Each answer is checked for:
+- Whether it satisfies the expected criterion.
+- Whether it is grounded in the supplied sources or resume.
+- Whether it is relevant to the question.
+- Whether it invents user experience or employer information.
+
+The evaluator uses a separate structured model call to assess the generated answer.
+
+### Evaluation Behavior
+
+- Cases are stored in `evals/dataset.jsonl`.
+- Each suite reports passed cases, total cases, and percentage score.
+- Retrieval additionally reports MRR.
+- Failed cases print diagnostic information.
+- The process exits with status `1` when a suite falls below its configured threshold.
+- The `rules` suite runs offline.
+- `scope` requires `GOOGLE_API_KEY`.
+- `retrieval` and `answer` also require an ingested knowledge base.
+
+This separates deterministic unit testing from model-dependent quality evaluation.
+
+---
+
+## 8. Automated Job Finder
+
+The `job_finder/` module adds job discovery to the career platform.
+
+It supports saved search configurations and job listing collection from:
+
+- Indeed
+- Glassdoor
+- Wellfound
+
+### Search Configuration
+
+Users can create and manage searches using:
+- Keywords.
+- Location.
+- Remote preference.
+- Job type.
+- Search frequency.
+
+Supported job types:
+- Full-time.
+- Contract.
+- Internship.
+
+Supported search frequencies:
+- Every 6 hours.
+- Every 24 hours.
+
+### Job Listing Data
+
+Scraped listings are normalized into a common structure containing:
+- Job title.
+- Company.
+- Location.
+- Description.
+- Application URL.
+- Skills extracted from job text.
+- Salary range when available.
+- Job type.
+- Remote status.
+- Source job-board identifier.
+- Scrape status and timestamps.
+
+### Scraper Infrastructure
+
+The shared scraper base provides:
+- Asynchronous HTTP requests using HTTPX.
+- HTML parsing using Selectolax.
+- Stable job identifiers.
+- Per-domain rate limiting.
+- Exponential retry with jitter.
+- Configurable request timeouts.
+- Retry handling for network and HTTP failures.
+- Robots.txt checks.
+
+Job listings are deduplicated using a unique board/job identifier.
+
+### Search and Listing APIs
+
+Authenticated users can:
+- Create, list, update, and delete saved searches.
+- Run a search manually.
+- Retrieve listings for a specific search.
+- Browse all their listings.
+- Filter by keyword, location, remote status, job type, board, skills, and salary range.
+- Paginate results.
+- Retrieve an individual listing.
+
+The scheduler interval and scraper behavior are configurable through environment settings.
+
+---
+
+## 9. Authentication & Account Security
+
+ExamCV includes a persistent authentication and session system.
+
+**Implemented capabilities**
+- User registration.
+- Email verification using OTP.
+- OTP resend and expiration.
+- Attempt limits and resend cooldowns.
+- Password hashing with Argon2.
+- JWT access and refresh tokens.
+- Refresh-token rotation.
+- Session persistence.
+- Session revocation and logout.
+- Forgot-password and reset-password flows.
+- Authenticated user ownership checks.
+
+Email delivery uses SMTP. Development mode can log OTPs when SMTP is not configured.
+
+---
+
+## 10. Credits & AI Usage Tracking
+
+The project includes a dedicated credit and usage infrastructure.
+
+### Credit System
+
+- Individual credit wallets.
+- Credit transaction ledger.
+- Operation-specific costs.
+- Credit reservation before an operation.
+- Credit commitment after successful execution.
+- Reservation release when an operation fails.
+- Unlimited and metered entitlement support.
+
+Current configured operation costs:
+
+| Operation | Configured cost |
+|---|---:|
+| Analyze | 1 |
+| Deep Match | 2 |
+| Rewrite | 1 |
+| Chat | 1 |
+
+New accounts currently receive an unlimited entitlement by default. These configured costs are retained for internal accounting and future metered plans.
+
+### AI Usage Telemetry
+
+The usage-tracking layer records information such as:
+- Model name.
+- Input and output token usage.
+- Model invocation latency.
+- API failures.
+- Truncation indicators.
+- Estimated model cost when pricing configuration is supplied.
+
+Credit accounting and AI usage telemetry are separate concerns: the wallet tracks entitlement and transactions, while usage events track model activity.
+
+---
+
+## 11. Data & Persistence
+
+PostgreSQL is the primary database.
+
+The schema includes modules for:
+
+| Area | Representative tables |
+|---|---|
+| Accounts | `users`, `auth_otps`, `auth_sessions` |
+| Resume data | `resumes`, `generated_resumes`, `resume_templates` |
+| Analysis | `resume_analysis`, `resume_analysis_scores`, `analysis_feedback_items` |
+| Workflow tracking | `analysis_runs`, `workflow_steps`, `llm_requests`, `prompt_versions` |
+| Credits | `credit_wallets`, `credit_transactions`, `ai_usage_events` |
+| Career assistant | `chat_sessions`, `chat_messages` |
+| RAG | `kb_documents`, `kb_chunks` |
+| Job discovery | `job_searches`, `job_listings` |
+
+The database layer uses SQLAlchemy and PostgreSQL-specific functionality, including JSONB and pgvector.
+
+Schema creation is handled through the migration and table-creation modules in `database/migrations/`.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart TD
+    Client[Web Client / API Consumer] --> API[FastAPI]
+
+    API --> Auth[Authentication]
+    API --> Resume[Resume API]
+    API --> Chat[Career Assistant API]
+    API --> Jobs[Job Finder API]
+
+    Resume --> Graph[LangGraph Workflows]
+    Graph --> Analyzer[Analyzer Agent]
+    Graph --> Match[Deep Match Agent]
+    Graph --> Rewrite[Rewrite Agent]
+
+    Analyzer --> Gemini[Google Gemini]
+    Match --> Gemini
+    Rewrite --> Gemini
+
+    Chat --> Guard[Input Guardrails]
+    Guard --> Classifier[Scope Classifier]
+    Classifier --> RAG[RAG Retrieval]
+    RAG --> PG[(PostgreSQL + pgvector)]
+    RAG --> Coach[Career Answer Model]
+    Coach --> Output[Output Guardrails]
+
+    Jobs --> Scrapers[Job Board Scrapers]
+    Scrapers --> Boards[Indeed / Glassdoor / Wellfound]
+
+    Resume --> PDF[LaTeX + PDF Pipeline]
+    PDF --> Cloudinary[Cloudinary Preview Storage]
+    PDF --> PG
+
+    Auth --> PG
+    Resume --> PG
+    Chat --> PG
+    Jobs --> PG
+    API --> Credits[Credit & Usage Services]
+    Credits --> PG
+
+    Evals[Offline Evaluation Harness] --> Guard
+    Evals --> RAG
+    Evals --> Coach
+```
+
+---
+
+## Technology Stack
+
+| Layer | Technologies |
+|---|---|
+| Language | Python |
+| API | FastAPI, Uvicorn |
+| AI orchestration | LangGraph, LangChain |
+| LLM provider | Google Gemini |
+| Structured validation | Pydantic v2 |
+| Embeddings | Gemini Embeddings |
+| Vector retrieval | PostgreSQL, pgvector, HNSW |
+| Database | PostgreSQL, SQLAlchemy, Psycopg |
+| Authentication | JWT, PyJWT, Argon2 |
+| PDF extraction | pypdf |
+| PDF rendering | PyMuPDF |
+| Resume generation | LaTeX, pdflatex |
+| Preview storage | Cloudinary |
+| Email | SMTP |
+| Web scraping | HTTPX, Selectolax |
+| Retry handling | Tenacity |
+| Scheduling | APScheduler |
+| Testing | pytest, FastAPI TestClient |
+
+---
+
+## Project Structure
+
+```text
+exam-cv/
+│
+├── agents/
+│   ├── analyzer_agent.py
+│   ├── deep_match_agent.py
+│   └── resume_rewrite_agent.py
+│
+├── api/
+│   ├── controllers/
+│   │   ├── auth.py
+│   │   └── resume.py
+│   └── routes/
+│       ├── auth.py
+│       ├── chat.py
+│       ├── job_search.py
+│       └── resume.py
+│
+├── chatbot/
+│   ├── prompts.py
+│   └── service.py
+│
+├── config/
+│   ├── settings.py
+│   └── cloudinary.py
+│
+├── data/
+│   ├── compact_guidelines.py
+│   ├── guidelines.py
+│   └── resume_templates/
+│       ├── _common.py
+│       └── template_1.py ... template_11.py
+│
+├── database/
+│   ├── migrations/
+│   │   ├── create_tables.py
+│   │   ├── chat_rag.sql
+│   │   └── schema_tables/
+│   └── operations/
+│       ├── auth.py
+│       ├── auth_otps.py
+│       ├── auth_sessions.py
+│       ├── chat.py
+│       ├── credits.py
+│       ├── ai_usage.py
+│       ├── generate_resume.py
+│       ├── resume_analysis.py
+│       └── ...
+│
+├── docs/
+│   └── architecture.md
+│
+├── evals/
+│   ├── dataset.jsonl
+│   └── run_evals.py
+│
+├── extras/
+│   ├── README.md
+│   ├── local_workflow.py
+│   ├── main.py
+│   └── ...
+│
+├── graphs/
+│   ├── agent_states.py
+│   ├── nodes.py
+│   └── resume_workflow.py
+│
+├── guardrails/
+│   └── rules.py
+│
+├── job_finder/
+│   ├── models/
+│   ├── scrapers/
+│   │   ├── base.py
+│   │   ├── glassdoor.py
+│   │   ├── indeed.py
+│   │   └── wellfound.py
+│   └── services/
+│       └── job_search.py
+│
+├── knowledge_base/
+│   ├── interview_prep.md
+│   ├── job_search.md
+│   └── resume_writing.md
+│
+├── llms/
+│   ├── embeddings.py
+│   ├── gemini.py
+│   └── usage_tracking.py
+│
+├── models/
+│   ├── chat.py
+│   └── structured_outputs.py
+│
+├── rag/
+│   ├── chunking.py
+│   ├── ingest.py
+│   └── retriever.py
+│
+├── services/
+│   └── credits.py
+│
+├── tests/
+│   ├── conftest.py
+│   ├── fixtures.py
+│   ├── test_chat_guardrails.py
+│   ├── test_chat_pipeline.py
+│   ├── test_resume_flow.py
+│   └── test_templates.py
+│
+├── utils/
+│   ├── candidate_info.py
+│   ├── email.py
+│   ├── jwt.py
+│   ├── latex_compiler.py
+│   ├── pdf_preview.py
+│   ├── pdf_read.py
+│   └── ...
+│
+├── app.py
+├── requirements.txt
+├── .env.example
+├── Dockerfile.vercel
+└── vercel.json
+```
+
+---
+
+## Getting Started
+
+### Requirements
+
+- Python 3.10+
+- PostgreSQL
+- PostgreSQL `pgvector` extension for RAG and career chat
+- Google Gemini API key
+- TeX Live or MiKTeX with `pdflatex` available on PATH
+- Cloudinary account for resume preview uploads
+- SMTP credentials for production email delivery
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/wVishal007/exam-cv.git
+cd exam-cv
+git checkout upgrade-auth
+```
+
+### 2. Create a virtual environment
+
+**Windows PowerShell**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+**Linux / macOS**
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+```
+
+### 3. Install dependencies
+
+```bash
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### 4. Configure environment variables
+
+```bash
+copy .env.example .env
+```
+
+On Linux/macOS:
+
+```bash
 cp .env.example .env
 ```
 
-2. Fill in your values:
+Configure at least:
 
 ```env
-GOOGLE_API_KEY=your_gemini_api_key_here
-MISTRAL_API_KEY=your_mistral_api_key_here
-NVIDIA_API_KEY=your_nvidia_api_key_here
+GOOGLE_API_KEY=your_google_gemini_api_key
 
-# Required for the API:
-JWT_SECRET_KEY=your_jwt_secret_here
-DATABASE_URL=sqlite:///resume_agent.db
+DATABASE_URL=postgresql+psycopg://postgres:password@localhost:5432/resume_llm
+
+JWT_SECRET_KEY=replace_with_a_long_random_secret
+OTP_HASH_SECRET=replace_with_another_random_secret
+
+CLOUDINARY_URL=cloudinary://api_key:api_secret@cloud_name
 ```
 
-> **Security**: Never commit `.env` to version control - it's in `.gitignore`. Use a strong, random `JWT_SECRET_KEY` in production.
+Configure SMTP variables if you want real email delivery.
 
-All configuration is centralized in `config/settings.py` (Pydantic Settings v2). It reads `.env` automatically and exposes typed values (`settings.GOOGLE_API_KEY`, `settings.DATABASE_URL`, `settings.JWT_SECRET_KEY`, etc.) used by the DB engine, JWT utils, auth controllers, and LLM providers — replacing the old scattered `load_dotenv()` / `os.getenv()` calls.
+### 5. Create the database
 
-## Usage
+Create a PostgreSQL database matching your `DATABASE_URL`.
 
-### 1. Run the web API (serves the built frontend)
+Then initialize the application tables:
 
 ```bash
-# From the backend, with frontend/dist already built (see step 2)
-uvicorn app:app --reload
+python -c "from database.migrations.create_tables import create_all_tables"
 ```
 
-Then open `http://127.0.0.1:8000`. The FastAPI docs are at `/docs`.
+For RAG, ensure pgvector is available:
 
-> ⚠️ **`app.py` mounts `frontend/dist` at `/`.** The browser is served the
-> **production build**, not the Vite dev server. `npm run dev` on port 5173 is a
-> *separate* origin that talks to the same API via `VITE_API_BASE_URL`.
->
-> This matters: after changing frontend code you must `npm run build`, or the
-> page you're testing in the browser is the previous bundle. Likewise, the API
-> must be running with `--reload` for backend edits to take effect.
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+```
 
-Database tables are created by `database/migrations/create_tables.py`
-(`create_all_tables()`), which fans out to the DDL functions in
-`database/migrations/schema_tables/schema_tables.py`. `app.py` calls it on
-startup; it is idempotent and safe to run against existing databases.
+The application table-creation routine attempts to create the chat and RAG tables. If pgvector is unavailable, the core resume application can still initialize, but chat/RAG will not be ready.
 
-### 2. Build or develop the frontend
+### 6. Start the API
 
 ```bash
-cd project/frontend
-npm install
-cp .env.example .env        # set VITE_API_BASE_URL to your FastAPI server
-npm run build               # output goes to frontend/dist (served by app.py)
+uvicorn app:app --reload --host 127.0.0.1 --port 8000
 ```
 
-For iterative work, run the dev server instead:
+Open:
+
+- API: `http://127.0.0.1:8000`
+- Swagger documentation: `http://127.0.0.1:8000/docs`
+- OpenAPI schema: `http://127.0.0.1:8000/openapi.json`
+
+### 7. Ingest the RAG knowledge base
+
+After configuring Gemini and PostgreSQL with pgvector:
 
 ```bash
-npm run dev                 # http://localhost:5173, proxies to VITE_API_BASE_URL
+python -m rag.ingest
 ```
 
-| Script | Does |
-|--------|------|
-| `npm run dev` | Vite dev server with HMR |
-| `npm run build` | `tsc -b && vite build` — type-checks, then bundles to `dist/` |
-| `npm run lint` | `eslint .` |
-| `npm run preview` | Serves the built `dist/` locally |
+---
 
-> There is no standalone `typecheck` script and no test runner; type checking
-> runs as the first half of `npm run build`.
+## Environment Configuration
 
-### Frontend architecture
+The complete reference is `.env.example`.
 
-```
-src/
-├── api/          # the only place URLs and request shapes are defined
-│   ├── auth.ts        register / login / profile
-│   └── resume.ts      analyze / rewrite / getGeneratedResumePdf / templates / history
-├── hooks/        # all React Query hooks (useResume.ts) — components never call api/ directly
-├── lib/          # axios instance + error helper, QueryClient
-├── context/      # Auth (tokens, current user) and Theme (light/dark, persisted)
-├── components/   # ui/ primitives + layout/ + AnalysisReport
-├── pages/        # Dashboard (analyze), Templates (rewrite), History, Login, Register
-└── types/        # hand-written mirrors of the API response shapes
-```
+| Variable | Purpose |
+|---|---|
+| `GOOGLE_API_KEY` | Gemini API access |
+| `DATABASE_URL` | PostgreSQL connection |
+| `JWT_SECRET_KEY` | JWT signing secret |
+| `JWT_ALGORITHM` | JWT signing algorithm |
+| `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | Access token lifetime |
+| `JWT_REFRESH_TOKEN_EXPIRE_DAYS` | Refresh token lifetime |
+| `OTP_HASH_SECRET` | OTP hashing secret |
+| `EMAIL_ENABLED` | Enable SMTP email |
+| `SMTP_HOST`, `SMTP_PORT` | SMTP server |
+| `SMTP_USER`, `SMTP_PASSWORD` | SMTP credentials |
+| `CLOUDINARY_URL` | Cloudinary configuration |
+| `ANALYZER_MODEL` | Resume analyzer model |
+| `DEEP_MATCH_MODEL` | Deep Match model |
+| `REWRITE_MODEL` | Resume rewriting model |
+| `CHAT_MODEL` | Career assistant model |
+| `EMBEDDING_MODEL` | Embedding model |
+| `RAG_TOP_K` | Number of retrieved chunks |
+| `RAG_MIN_SIMILARITY` | Minimum retrieval similarity |
+| `CHAT_HISTORY_MESSAGES` | Conversation history limit |
+| `CHAT_RATE_LIMIT_PER_HOUR` | Hourly chat limit |
+| `SCHEDULER_INTERVAL_HOURS` | Job search scheduler interval |
+| `SCRAPER_MAX_RETRIES` | Scraper retry limit |
+| `SCRAPER_REQUEST_TIMEOUT` | Scraper request timeout |
 
-The layering is strict: **pages → hooks → api**. `src/types/index.ts` must stay
-in sync with the response shapes documented above — it is the only guard against
-a contract drift like passing a source id to the generated-PDF route.
+The application settings contain additional controls for model token limits, temperature, timeout, retries, credit costs, and scraper behavior.
 
-Auth tokens live in `localStorage` (`access_token`, `refresh_token`) and are
-attached by the axios request interceptor; a 401 is retried once after a refresh
-and clears the tokens only if that refresh fails.
+---
 
-### 3. Run the local CLI
+## API Overview
 
-```bash
-python extras/main.py
-```
+The API is organized into authentication, resume, career assistant, and job-search routes. All user-specific endpoints require authentication.
 
-A file dialog opens - select a resume PDF, and the LangGraph workflow runs locally: extract text → analyze → print ATS score, feedback, suggestions, and job-vs-resume analysis.
+### Authentication
 
-### 4. Run the local experimentation workflow
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/add/user` | Register |
+| POST | `/login/user` | Login |
+| GET | `/my/profile` | Retrieve authenticated profile |
+| POST | `/auth/register` | Registration flow |
+| POST | `/auth/verify-email` | Verify email OTP |
+| POST | `/auth/resend-verification-otp` | Resend verification OTP |
+| POST | `/auth/login` | Login |
+| POST | `/auth/refresh` | Refresh access token |
+| POST | `/auth/logout` | Revoke session |
+| POST | `/auth/forgot-password` | Start password recovery |
+| POST | `/auth/reset-password` | Reset password |
+| GET | `/auth/me` | Current authenticated user |
 
-```bash
-# Dry-run: print the compiled graph structure + state fields (no LLM calls)
-python extras/local_workflow.py --dry-run
+### Resume
 
-# Analyze a resume (scope=1, stops after analysis)
-python extras/local_workflow.py path\to\resume.pdf
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/analyze_resume` | Analyze uploaded resume |
+| POST | `/deep_match` | Detailed job matching |
+| POST | `/rewrite_resume` | Rewrite and generate PDF |
+| GET | `/templates` | List available templates |
+| GET | `/analysis-history` | Retrieve analysis history |
+| GET | `/rewrite-history` | Retrieve rewrite history |
+| GET | `/generated-rewrites/{new_resume_id}/pdf` | Download generated PDF |
+| GET | `/generated-resumes/{resume_id}/pdf` | Legacy PDF download route |
 
-# Analyze + rewrite with a template (scope=2)
-python extras/local_workflow.py path\to\resume.pdf --rewrite 3 --jd "Backend AI engineer role..."
-```
+### Career Assistant
 
-`extras/local_workflow.py` is a single-file copy of the LangGraph pipeline (state → nodes → conditional routing → compiled workflow → local invocation). It reuses the real `ResumeAgent`, template maps, and guidelines, so it behaves like production — but you can safely tweak nodes/routing to prototype changes without touching `graphs/`. Both scripts prepend the project root to `sys.path`, so run them from the `project/` directory.
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/chat` | Send a career question |
+| GET | `/chat/sessions` | List chat sessions |
+| GET | `/chat/sessions/{session_id}/messages` | Retrieve session messages |
+| DELETE | `/chat/sessions/{session_id}` | Delete a chat session |
 
-### 5. Run the template tests
+### Job Finder
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/job-searches` | Create a saved search |
+| GET | `/job-searches` | List saved searches |
+| GET | `/job-searches/{search_id}` | Retrieve a search |
+| PATCH | `/job-searches/{search_id}` | Update a search |
+| DELETE | `/job-searches/{search_id}` | Delete a search |
+| POST | `/job-searches/{search_id}/run` | Run scraping immediately |
+| GET | `/job-searches/{search_id}/listings` | List results for a search |
+| GET | `/job-searches/listings/all` | Browse and filter all listings |
+| GET | `/job-searches/listings/{listing_id}` | Retrieve an individual listing |
+
+For exact request schemas and response models, use the generated Swagger documentation.
+
+---
+
+## Testing
+
+The project includes automated tests for resume workflows, template generation, chatbot behavior, and guardrails.
+
+Run:
 
 ```bash
 python -m pytest tests/ -q
 ```
 
-Requires `pdflatex` and `pypdf` on PATH (they are test-time only, not runtime
-dependencies). The suite compiles all 11 templates on a **single** `pdflatex`
-pass — matching `utils/latex_compiler.py` — and asserts:
-
-- every template renders, and every one exposes `assemble(..., info=...)`;
-- injected identity reaches the PDF, and the template author's own name never does;
-- missing identity renders visible placeholders;
-- a long resume paginates with text on *every* page (the blank-page-1 regression);
-- templates 2-5 repeat their sidebar furniture on every page;
-- `utils/candidate_info.py` lifts identity out of extracted resume text.
-
-Tests that need `pdflatex` skip themselves when it is not installed.
-
-## API Reference
-
-All resume endpoints require a Bearer token obtained via login.
-
-### Auth
-
-| Method | Path | Auth | Description |
-|--------|------|------|-------------|
-| `POST` | `/add/user` | - | Register `{name, email, password}`; password hashed with argon2 |
-| `POST` | `/login/user` | - | Login `{email, password}` → `{access_token, refresh_token}` |
-| `GET` | `/my/profile` | Bearer | Returns `{ "user_id": <int> }` — **nothing else**, no name or email |
-
-### Resume
-
-| Method | Path | Auth | Description |
-|--------|------|------|-------------|
-| `POST` | `/analyze_resume` | Bearer | Multipart: `file` (PDF) + `job_description` (form) → analysis |
-| `POST` | `/rewrite_resume` | Bearer | Multipart: `file`, `job_description`, `template_id` → analysis + compiled PDF |
-| `GET` | `/generated-rewrites/{new_resume_id}/pdf` | Bearer | Serves one generated PDF from `generated_resumes.pdf_data` (owner-checked) |
-| `GET` | `/generated-resumes/{resume_id}/pdf` | Bearer | Deprecated alias: newest render for a source resume |
-| `GET` | `/templates` | - | `[{template_id, preview_img, name}]` for the rewrite picker |
-
-> The form field is **`template_id`**, not `resume_format`. `resume_format` is the
-> name of the same value *inside* the LangGraph state (`agentState`), and the
-> controller renames it at the HTTP boundary.
-
-Both resume endpoints:
-
-1. Save the upload to a temp file and extract text via `pypdf`
-2. Run the LangGraph workflow via `api/controllers/resume.py`
-3. Persist the resume and analysis rows in one transaction
-   (`database/operations/resume_flow.py`). Nothing is stored when the workflow
-   fails.
-4. Rewrite additionally compiles to a uniquely named temp PDF, uploads a unique
-   preview image, then persists the LaTeX and PDF bytes in the **same**
-   transaction as the resume and analysis rows.
-
-> If `job_description` is empty, the route substitutes a default prompt to tailor the resume to the job market.
-
-### Response shapes
-
-`/analyze_resume` and `/rewrite_resume` share the analysis fields; rewrite adds
-`new_resume_id`, `pdf_url`, and `preview_img_url`.
-
-```jsonc
-{
-  "resume_id": 12,                    // source resume row
-  "ats_score": 88,
-  "feedback": "...",
-  "suggestions": "...",
-  "job_vs_resume_analysis": "...",    // a STRING of prose — NOT an object
-  "analysis_match_score": 69,         // top-level sibling, NOT nested
-  "new_resume_id": 34,                // rewrite only: generated row id
-  "pdf_url": "/generated-rewrites/34/pdf",   // rewrite only
-  "preview_img_url": "https://..."           // rewrite only
-}
-```
-
-> ⚠️ **`job_vs_resume_analysis` is a string, and `analysis_match_score` is a
-> top-level field.** The analyzer's structured output nests both
-> (`{analysis_match_score, job_analysis_feed_back}` in
-> `models/structured_outputs.py`), but `graphs/nodes.py` flattens that model
-> before it reaches HTTP. Consumers that treat the analysis as an object get
-> `undefined` for both the score and the feedback text.
-
-`/rewrite_resume` also returns `pdf_url`, the server's pointer to the exact
-generated row. Pass `new_resume_id` to the download API; passing `resume_id`
-resolves to a different source lookup and can download the wrong PDF.
-
-### Known gap
-
-`GET /resumes` (resume history for the dashboard) is **not implemented** — the
-History page surfaces this as an explicit "not available yet" state rather than
-an empty list.
-
-### Auth flow
-
-```
-Register  →  POST /add/user
-Login     →  POST /login/user           → access_token + refresh_token
-Use API   →  Authorization: Bearer <access_token>   (sub = user_id, type = "access")
-```
-
-Tokens are signed with HS256 using `JWT_SECRET_KEY`. Access tokens last 300 minutes, refresh tokens 7 days (`utils/jwt.py`).
-
-## Project Structure
-
-```
-project/
-├── app.py                     # FastAPI app (routes + StaticFiles(frontend/dist) at "/")
-├── requirements.txt
-├── .env                       # Secrets (git-ignored)
-├── .env.example               # Key template (tracked)
-├── .gitignore
-├── README.md
-├── docs/
-│   └── architecture.md        # In-depth architecture reference
-├── extras/                    # Relocated scripts + dead code (NOT imported by app.py)
-│   ├── README.md
-│   ├── main.py                # Local CLI entry point (file-dialog flow)
-│   ├── local_workflow.py      # Single-file LangGraph experimentation workflow
-│   ├── clean_up.py            # Deletes caches / build artifacts
-│   ├── data/format.py         # Legacy locked LaTeX format (dead)
-│   ├── data/resume_templates/seed_templates.py   # Seeds resume_templates table
-│   ├── database/operations/candidate_profile.py  # Empty stub (dead)
-│   ├── database/migrations/schema_tables/v2/     # Commented-out future schema (dead)
-│   ├── models/schemas/auth.py                    # Unused Pydantic auth schemas (dead)
-│   └── llms/mistral.py  llms/nvidia.py           # Alternate LLM configs (unused)
-├── config/
-│   ├── __init__.py
-│   └── settings.py            # Centralized Pydantic Settings (reads .env)
-├── agents/
-│   ├── analyzer_agent.py          # Analyzer model w/ structured output (Gemini)
-│   └── resume_rewrite_agent.py    # Rewriter model w/ structured output (Gemini)
-├── api/
-│   ├── __init__.py
-│   ├── controllers/
-│   │   ├── auth.py                # register / login / get_current_user (JWT)
-│   │   └── resume.py              # analyze_resume / rewrite_resume (workflow calls)
-│   └── routes/
-│       ├── auth.py                # POST /add/user, /login/user, GET /my/profile
-│       └── resume.py              # POST /analyze_resume, /rewrite_resume,
-│                                 # GET /templates, /generated-rewrites/{id}/pdf
-├── data/
-│   ├── __init__.py
-│   ├── guidelines.py              # Strict analysis / ATS optimization guidelines
-│   └── resume_templates/          # 11 selectable LaTeX template modules
-│       ├── _common.py             # Shared escaping / header rendering
-│       └── template_1.py .. template_11.py
-├── database/
-│   ├── __init__.py
-│   ├── db.py                      # SQLAlchemy engine (DATABASE_URL) + text()
-│   ├── migrations/
-│   │   ├── create_tables.py       # create_all_tables() + pdf_data ALTER - run once per DB
-│   │   └── schema_tables/
-│   │       └── schema_tables.py   # DDL for all tables, triggers, and chat/RAG index
-│   └── operations/                # repositories (CRUD)
-│       ├── auth.py                # create_user / login_user
-│       ├── auth_sessions.py       # refresh-token session persistence
-│       ├── upload_resume.py       # insert resume row (RETURNING resume_id)
-│       ├── resume_analysis.py     # insert analysis + scores + feedback items
-│       ├── generate_resume.py     # insert generated_resumes row (+ pdf bytes) / read PDF
-│       ├── llm_models.py          # llm_models lookup
-│       └── resume_templates.py    # get_templates() for the frontend picker
-├── frontend/                     # React 19 + TypeScript + Vite + Tailwind v4 SPA
-│   ├── src/api/ hooks/ lib/ context/ components/ pages/ types/
-│   ├── dist/                      # built bundle served by app.py
-│   ├── FRONTEND_NOTES.md          # frontend integration notes
-│   ├── vite.config.ts  eslint.config.js
-│   └── package.json
-├── graphs/
-│   ├── agent_states.py            # TypedDict workflow state
-│   ├── nodes.py                   # analyze / rewrite / conditional nodes
-│   └── resume_workflow.py         # LangGraph StateGraph compilation
-├── llms/
-│   └── gemini.py                  # Gemini LLM configuration
-├── models/
-│   ├── classes.py                 # BaseLLM registration wrapper
-│   └── structured_outputs.py      # LLM output models (analyzer / rewrite / JD match)
-├── utils/
-│   ├── jwt.py                     # create_access_token / create_refresh_token
-│   ├── token_hash.py              # refresh-token hashing
-│   ├── latex_compiler.py          # LaTeX → PDF via pdflatex
-│   ├── pdf_preview.py             # PDF → PNG preview via PyMuPDF
-│   ├── cloudinary_upload.py       # preview upload
-│   ├── candidate_info.py          # identity extraction from resume text
-│   ├── mapping.py                 # template index → format/assemble/rules
-│   └── pdf_read.py                # PDF text extraction
-├── tests/                         # Template compilation + identity tests
-└── output/
-    └── resumes/                   # legacy local scratch (intermediates now use the OS temp dir)
-```
-
-## How It Works
-
-### LangGraph Workflow (`graphs/`)
-
-```python
-StateGraph(agentState)
-  → START → "analyze" (Analyzer Agent)
-  → Conditional Edge (scope):
-      scope == 1  → END
-      scope != 1  → "rewrite" (Rewrite Agent) → END
-```
-
-The `agentState` carries: `data`, `guidelines`, `job_description`, `scope`, `resume_format`, `ats_score`, `feedback`, `suggestions`, `job_vs_resume_analysis`, `analysis_match_score`, `latex_code`.
-
-- `api/controllers/resume.py` invokes the workflow with `scope=1` for analysis-only, or `scope=2` + `resume_format` for the full rewrite path.
-- The rewrite node picks `format` / `format_rules` / `assemble()` via `utils/mapping.py`, then returns the assembled `latex_code` and the higher of the two ATS scores.
-- `extras/local_workflow.py` reuses the same `agentState`, `ResumeAgent`, and template maps to build an identical graph in one file — edit its nodes/routing to experiment locally without touching the production `graphs/`.
-
-### Agents & Structured Outputs (`agents/`, `models/structured_outputs.py`)
-
-Both agents use `gemini_llm.with_structured_output(...)`:
-
-```python
-class job_vs_resume_analysis_class(BaseModel):
-    analysis_match_score: int (1-100)   # 69 if no JD provided
-    job_analysis_feed_back: str         # "no job description provided" if none
-
-class analyzer_output(BaseModel):
-    ats_score: int (1-100)
-    feedback: str
-    suggestions: str
-    job_vs_resume_analysis: job_vs_resume_analysis_class
-
-class rewrite_output(BaseModel):
-    ats_score: int (1-100)
-    latex_code: str
-```
-
-> The LLM output nests the JD match as an object, but `graphs/nodes.py` **flattens
-> it before it leaves the graph**:
->
-> ```python
-> "job_vs_resume_analysis": response.job_vs_resume_analysis.job_analysis_feed_back,  # str
-> "analysis_match_score": response.job_vs_resume_analysis.analysis_match_score        # int
-> ```
->
-> So the HTTP payload has a string plus a sibling integer — never the nested
-> object. See the [Response shapes](#response-shapes) table.
-
-### Templates (`data/resume_templates/`, `utils/mapping.py`)
-
-Each `template_N.py` exposes `format`, `format_rules`, and `assemble()`:
-
-- **`format`** - `LOCKED_TOP` + `BODY_MARK` + `BODY`: the skeleton sent to the model.
-- **`LOCKED_TOP`** - preamble, macros, and a *placeholder* header. The model must never change it.
-- **`BODY_MARK` + `BODY`** - the only part the model rewrites.
-- **`format_rules`** - strict rules for valid LaTeX output.
-- **`assemble(model_output, info=None)`** - discards whatever the model did to the top and re-attaches the real header, rendered from `info`.
-
-**Identity is supplied per call, not baked into the template.** A template renders a
-different header for every candidate, so the 11 templates are safe to share across
-users. `graphs/nodes.py` and `extras/local_workflow.py` call
-`extract_candidate_info(state["data"])` on the uploaded resume's extracted text and
-pass the result as `info`. Missing fields fall back to obvious placeholders
-(`[CANDIDATE NAME]`, …) rather than leaking the template author's details.
-
-Escaping, placeholder tokens, and header rendering live once in
-`data/resume_templates/_common.py`, so all 11 templates stay in sync.
-
-`utils/mapping.py` dynamically imports all 11 templates into `template_map`,
-`assemble_map`, and `format_rules_map` keyed by `1-11`.
-
-#### Pagination and the sidebar templates
-
-Templates 2, 3, 4, and 5 use a two-column sidebar. This used to be a `tabular`,
-which cannot break across pages: once the body outgrew one page, TeX pushed the
-entire box to page 2 and left page 1 blank.
-
-The sidebar is now page furniture drawn with `eso-pic`:
-
-- `\AddToShipoutPictureBG` paints the band (or hairline) on **every** page;
-- `\AddToShipoutPictureFG*` paints the name and contact block on page 1 only;
-- the body returns to normal flow with a widened left margin.
-
-`\AtPageLowerLeft` / `\AtPageUpperLeft` position against absolute page
-coordinates, so this is correct on the **first** `pdflatex` pass — which matters,
-because `utils/latex_compiler.py` compiles exactly once. A TikZ `remember
-picture` / `current page` anchor would need a second pass and would render blank
-the first time.
-
-Templates 1 and 6-11 have no sidebar and paginate normally.
-
-### Database (`database/`)
-
-`create_all_tables()` (`database/migrations/create_tables.py`) fans out to the DDL
-functions in `database/migrations/schema_tables/schema_tables.py`, including the
-idempotent `alter_generated_resumes_add_pdf_data()` (`ALTER TABLE ... ADD COLUMN
-IF NOT EXISTS pdf_data BYTEA`):
-
-- `users`, `auth_sessions` - accounts and refresh-token sessions
-- `credit_wallets`, `credit_transactions`, `ai_usage_events` - credit-only entitlement, append-only ledger, and model usage
-- `resume`, `candidate_profiles`, `job_descriptions` - uploaded source material
-- `resume_templates`, `llm_models` - reference data for the UI picker and LLM bookkeeping
-- `resume_analysis`, `resume_analysis_scores`, `analysis_feedback_items` - per-run scores and structured feedback
-- `analysis_runs`, `workflow_steps`, `llm_requests` - per-run tracing
-- `prompt_versions`, `resume_version`, `generated_resumes` - versioning and rewrite output (LaTeX, Cloudinary preview URL, compiled PDF bytes in `pdf_data`)
-- `kb_documents`, `kb_chunks`, `chat_sessions`, `chat_messages` - career coach knowledge base and saved conversations
-
-Repository functions live in `database/operations/` and are used by the API controllers.
-
-## Customization
-
-### Centralized Configuration
-Edit `config/settings.py` to add/rename config values. All modules access them as `settings.<FIELD>`; API keys are also mirrored into the process environment so LangChain providers (chat models) pick them up like before.
-
-### Modify Analysis Guidelines
-Edit `data/guidelines.py` - 30 sections covering ATS, keywords, experience, projects, AI/ML, leadership, etc.
-
-### Modify LaTeX Templates
-Edit `data/resume_templates/template_N.py`:
-- **Identity**: nothing to edit — identity arrives per call via `assemble(..., info=...)`
-- **Header**: change `_header_tokens()` in the template, or `render_header()` in `_common.py` to change all of them at once
-- **Sections**: Modify `BODY` sections; **Rules**: update `format_rules`
-
-### Add a Template
-1. Create `data/resume_templates/template_12.py` (copy an existing one)
-2. Seed a row in `resume_templates` (see `extras/data/resume_templates/seed_templates.py`) so the frontend picker can list it
-3. `utils/mapping.py` auto-discovers every `template_*.py` for the LaTeX side
-
-> `utils/mapping.py` builds `template_map` / `assemble_map` / `format_rules_map` keyed by index, so the LaTeX template index and the `resume_templates.template_id` row must be kept in agreement.
-
-### Switch LLMs
-Modify `llms/gemini.py`, `llms/mistral.py`, `llms/nvidia.py`, then update the imports in `agents/` (e.g. uncomment the NVIDIA line in `resume_rewrite_agent.py`).
-
-### Structured Outputs
-Modify `models/structured_outputs.py` to change analyzer/rewrite output schema.
-
-> If you change the analyzer's output shape, update **both** `graphs/nodes.py`
-> (which flattens it) and `frontend/src/types/index.ts` + the response-shape
-> table above. The nested `job_vs_resume_analysis` object is flattened into a
-> string plus a sibling `analysis_match_score`; consumers expecting the nested
-> object silently read `undefined`.
-
-## Roadmap / Known Issues
-
-- `GET /resumes` (resume history) is not implemented; the History page says so explicitly
-- `services/` and `prompts/` are reserved but currently empty (service layer & prompt templates to be added); their empty `__init__.py` files now live in `extras/`
-- `extras/main.py` (CLI) is a thin local harness; the API + controllers are the primary interface
-- `extras/local_workflow.py` is the sandbox for iterating on nodes/routing; promote stable changes back into `graphs/nodes.py` and `graphs/resume_workflow.py`
-- Frontend `npm run lint` reports 2 pre-existing `react-refresh/only-export-components` errors (a `useAuth`/`useTheme` hook exported from the same file as its provider); fix by splitting the hooks into their own modules
-- `pdfjs-dist` is still listed in `frontend/package.json` but nothing imports it
-
-## License
-
-ISC License - see the root `package.json` for details.
+The test suite covers areas including:
+- Resume analysis and rewrite workflows.
+- Template rendering and formatting.
+- Deterministic prompt-injection and crisis checks.
+- PII redaction.
+- Output safety checks.
+- RAG chunking and embedding dimensions.
+- Prompt delimiter escaping.
+- Citation validation.
+- Canary leakage prevention.
+- Chat session ownership.
+- Rate limiting and crisis handling.
+- Credit reservation release after model failures.
+- Model usage preservation when calls fail.
+
+For model-dependent evaluation, use the separate evaluation commands described in the Evaluation Framework section.
 
 ---
 
-**Built with**: Python, FastAPI, LangGraph, LangChain, Google Gemini, Pydantic, SQLAlchemy, pypdf, pdflatex, PyJWT, pwdlib, React 19, TypeScript, Vite, Tailwind CSS v4, TanStack Query, Axios
+## Deployment Notes
+
+The repository includes `Dockerfile.vercel` and `vercel.json` for deployment configuration.
+
+Important runtime dependencies:
+- PostgreSQL must be reachable during application startup.
+- `pdflatex` must be installed and available to the process.
+- Cloudinary configuration is required for resume preview uploads.
+- SMTP must be configured for production OTP email delivery.
+- pgvector is required for the career assistant's RAG functionality.
+- Gemini credentials are required for AI workflows and model-based evaluations.
+
+The compiled resume PDF is stored in PostgreSQL, which avoids depending on an ephemeral local filesystem for generated document downloads.
+
+---
+
+## Engineering Decisions
+
+A few implementation choices are particularly important to the design:
+
+1. **Separate AI responsibilities:** analysis, Deep Match, rewriting, classification, and answer generation have distinct prompts and output contracts.
+2. **LangGraph orchestration:** resume workflows use explicit graph state and nodes instead of a monolithic prompt.
+3. **Structured outputs:** Pydantic models provide machine-readable AI results.
+4. **Template integrity:** the LLM rewrites content while Python controls the final LaTeX structure.
+5. **Layered guardrails:** deterministic checks run before model calls, with model classification and output validation adding further checks.
+6. **RAG source validation:** returned citations are restricted to chunks actually retrieved by the application.
+7. **Offline evaluation:** quality checks are separated into independently runnable suites with explicit pass thresholds.
+8. **Durable PDF storage:** generated PDFs are stored in PostgreSQL; previews are stored in Cloudinary.
+9. **Transactional credit handling:** operations reserve credits before execution and release reservations when failures occur.
+10. **Usage observability:** model usage is tracked separately from account entitlements.
+11. **Controlled knowledge ingestion:** the knowledge base is indexed through a CLI workflow rather than a public document-upload route.
+12. **Modular job scraping:** a shared scraper base standardizes retries, parsing, rate limits, and normalized listing data.
+
+---
+
+## Documentation
+
+- [Architecture Documentation](docs/architecture.md)
+- [Extras and Experimental Modules](extras/README.md)
+- [Environment Template](.env.example)
+- [API Documentation](http://127.0.0.1:8000/docs)
+
+## Repository
+
+**GitHub:** https://github.com/wVishal007/exam-cv
+
+**Branch documented:** `upgrade-auth`
+
+---
+
+*ExamCV brings resume intelligence, career guidance, retrieval, safety, evaluation, and job discovery into one extensible AI platform.*
