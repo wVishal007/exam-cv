@@ -1,10 +1,10 @@
 import re
 from typing import List, Optional
-from urllib.parse import urlencode, urlparse, parse_qs
+from urllib.parse import urlencode, urljoin, urlparse, parse_qs
 
-from selectolax.parser import HTMLParser
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from app.scrapers.base import BaseScraper, ScrapedJob
+from app.scrapers.base import BaseScraper, ScrapedJob, stable_job_id
 from app.models.job_search import JobBoard
 
 
@@ -80,7 +80,7 @@ class GlassdoorScraper(BaseScraper):
         full_text = f"{title} {company} {location} {summary_text} {salary_text}"
 
         if not job_id:
-            job_id = f"glassdoor_{hash(title + company + location) % 1000000}"
+            job_id = stable_job_id("glassdoor", title, company, location)
 
         return ScrapedJob(
             board_job_id=job_id,
@@ -105,7 +105,7 @@ class GlassdoorScraper(BaseScraper):
         match = re.search(r"jobId[/=](\d+)", url)
         if match:
             return f"glassdoor_{match.group(1)}"
-        return f"glassdoor_{hash(url) % 1000000}"
+        return stable_job_id("glassdoor", url)
 
     def parse_job_detail(self, html: str, url: str) -> Optional[ScrapedJob]:
         tree = HTMLParser(html)

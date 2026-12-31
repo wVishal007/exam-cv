@@ -98,6 +98,14 @@ class Settings(BaseSettings):
     # Job search scheduler
     SCHEDULER_INTERVAL_HOURS: int = 6
 
+    # Job board scrapers
+    SCRAPER_REQUEST_TIMEOUT: float = 30.0
+    SCRAPER_USER_AGENT: str = "Mozilla/5.0 (compatible; ExamCVJobFinder/1.0)"
+    SCRAPER_RATE_LIMIT_PER_DOMAIN: float = 1.0
+    SCRAPER_BASE_DELAY: float = 1.0
+    SCRAPER_MAX_DELAY: float = 30.0
+    SCRAPER_MAX_RETRIES: int = 3
+
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),
         env_file_encoding="utf-8",
