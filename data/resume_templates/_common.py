@@ -11,6 +11,8 @@ always an argument. If none are supplied, `PLACEHOLDER_INFO` is used so the
 result is obviously a placeholder rather than somebody's real details.
 """
 
+import re
+
 ESCAPE_MAP = {
     "\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$",
     "#": r"\#", "_": r"\_", "{": r"\{", "}": r"\}",
@@ -150,3 +152,39 @@ def render_header(
         header_content = line1 or line2
 
     return {"FULLNAME": esc(fullname), "HEADER_CONTENT": header_content}
+
+_BODY_LINK = re.compile(r"\\link\s*\{([^{}]*)\}\s*\{((?:[^{}]|\\[{}])*)\}")
+_HOST = re.compile(r"^(?:[\w-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:[/?#]\S*)?$")
+
+
+def _url_key(url: str) -> str:
+    return re.sub(r"^https?://(www\.)?", "", url.strip().lower()).rstrip("/")
+
+
+def clean_body_links(body: str, info=None) -> str:
+    """Make the model-written `\\link{url}{text}` calls in the body safe.
+
+    - a bare host gets `https://` (otherwise the PDF link is relative and opens
+      whatever site is showing the PDF)
+    - empty, `#`, `[url]` and relative targets are removed
+    - a header URL (e.g. the portfolio) reused 2+ times in the body is treated
+      as a model guess and removed
+    """
+    header = {_url_key(url) for _, url in resolve_info(info)["links"]}
+    used = [_url_key(m.group(1)) for m in _BODY_LINK.finditer(body)]
+    guessed = {key for key in header if used.count(key) > 1}
+
+    def repl(m):
+        url, label = m.group(1).strip(), m.group(2)
+        valid = url.startswith(("http://", "https://", "mailto:", "tel:")) or (
+            _HOST.match(url) or re.match(r"^[^@\s/]+@[^@\s/]+\.\w+$", url)
+        )
+        if not valid or _url_key(url) in guessed:
+            return "\0"
+        return rf"\link{{{_with_scheme(url)}}}{{{label}}}"
+
+    body = _BODY_LINK.sub(repl, body)
+    body = re.sub(r"\\sep\s*\0|\0\s*\\sep(?![A-Za-z])", "\0", body)
+    while re.search(r"\\sep\s*\0|\0\s*\\sep(?![A-Za-z])", body):
+        body = re.sub(r"\\sep\s*\0|\0\s*\\sep(?![A-Za-z])", "\0", body)
+    return body.replace("\0", "")

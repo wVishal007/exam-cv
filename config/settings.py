@@ -72,6 +72,18 @@ class Settings(BaseSettings):
     DEEP_MATCH_MAX_TOKENS: int = 4096
     REWRITE_MAX_TOKENS: int = 8192
 
+    # Career coach + RAG. EMBEDDING_MODEL must produce EMBEDDING_DIMENSIONS
+    # vectors to match vector(768) in the kb_chunks table.
+    CHAT_MODEL: str = "gemini-3.1-flash-lite"
+    EMBEDDING_MODEL: str = "gemini-embedding-001"
+    CHAT_CLASSIFIER_MAX_TOKENS: int = 128
+    CHAT_MAX_TOKENS: int = 512
+    CHAT_RESUME_MAX_CHARS: int = 4000
+    CHAT_HISTORY_MESSAGES: int = 12
+    CHAT_RATE_LIMIT_PER_HOUR: int = 30
+    RAG_TOP_K: int = 4
+    RAG_MIN_SIMILARITY: float = 0.35
+
     # Credit-only accounting. Every account starts unlimited; costs are used
     # for internal reporting and for any future metered entitlement.
     DEFAULT_CREDIT_ENTITLEMENT: str = "unlimited"
@@ -79,8 +91,12 @@ class Settings(BaseSettings):
     ANALYZE_CREDIT_COST: int = 1
     DEEP_MATCH_CREDIT_COST: int = 2
     REWRITE_CREDIT_COST: int = 1
+    CHAT_CREDIT_COST: int = 1
     GEMINI_INPUT_COST_PER_1M_TOKENS: float | None = None
     GEMINI_OUTPUT_COST_PER_1M_TOKENS: float | None = None
+
+    # Job search scheduler
+    SCHEDULER_INTERVAL_HOURS: int = 6
 
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),
@@ -111,6 +127,7 @@ class Settings(BaseSettings):
             "analyze": self.ANALYZE_CREDIT_COST,
             "deep_match": self.DEEP_MATCH_CREDIT_COST,
             "rewrite": self.REWRITE_CREDIT_COST,
+            "chat": self.CHAT_CREDIT_COST,
         }
 
     def estimate_ai_cost(self, input_tokens: int, output_tokens: int) -> float | None:

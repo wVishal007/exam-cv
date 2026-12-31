@@ -9,7 +9,7 @@
 #               supplied per call, and omitted ones render as a placeholder.
 import re
 
-from ._common import PLACEHOLDER_INFO, fill, render_header
+from ._common import PLACEHOLDER_INFO, clean_body_links, fill, render_header
 
 img_preview = 'https://res.cloudinary.com/cxkcte6e/image/upload/v1790602623/Screenshot_2026-09-28_190333.png'
 
@@ -205,6 +205,8 @@ LATEX OUTPUT RULES (breaking any of these breaks compilation):
    project, at most 4 certifications.
 9. Never invent metrics, employers, locations, dates, technologies, or
    responsibilities. If a fact is not in the original resume, leave it out.
+10. Link URLs must be copied from the original resume. If a project has no URL,
+    write {} for Links. Never reuse the portfolio or header URL for a project.
 '''
 
 
@@ -228,5 +230,6 @@ def assemble(model_output: str, info: dict | None = None) -> str:
         body = s[m.start():]
 
     body = re.sub(r"\\end\{document\}\s*$", "", body.strip()).strip()
+    body = clean_body_links(body, info)
     locked_top = fill(LOCKED_TOP_TEMPLATE, _header_tokens(info))
     return locked_top + BODY_MARK + "\n\n" + body + "\n\n\\end{document}\n"

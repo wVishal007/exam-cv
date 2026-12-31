@@ -108,7 +108,8 @@ Experimentation workflow (`extras/local_workflow.py`) mirrors the same chain in 
 - **Python 3.10+**
 - **Node.js 20+** (to build the frontend)
 - **API Keys** (set in `.env`):
-  - `GOOGLE_API_KEY` - Google Gemini (required)
+  - `GOOGLE_API_KEY` - Google Gemini (required for analysis, rewrite, and career coach embeddings)
+  - PostgreSQL `pgvector` extension (required for career coach RAG)
   - `MISTRAL_API_KEY` - Mistral (optional, alternative LLM)
   - `NVIDIA_API_KEY` - NVIDIA (optional, alternative LLM)
 - **Auth / Database** (required for the API):
@@ -139,6 +140,21 @@ column, so run it once against **existing** databases too (it is safe to repeat)
 ALTER TABLE generated_resumes
 ADD COLUMN IF NOT EXISTS pdf_data BYTEA;
 ```
+
+The career coach needs the `vector` extension (`CREATE EXTENSION IF NOT EXISTS vector;`
+on a role with permission). `create_all_tables()` creates the chat/RAG tables when
+pgvector is available; if it is not, the core resume API still boots and the
+chat/RAG setup can be retried later with `create_chat_rag_tables()`.
+
+To populate the career coach's knowledge base after tables exist:
+
+```bash
+python -m rag.ingest
+```
+
+`rag.ingest` is CLI-only: it hashes `knowledge_base/*.md`, chunks on headings, embeds
+with `EMBEDDING_MODEL` (768 dimensions), and is safe to re-run. Offline guardrail
+evals can be run with `python -m evals.run_evals --suite rules`.
 
 Verify `pdflatex` is available if you plan to compile PDFs:
 
@@ -191,9 +207,9 @@ Then open `http://127.0.0.1:8000`. The FastAPI docs are at `/docs`.
 > must be running with `--reload` for backend edits to take effect.
 
 Database tables are created by `database/migrations/create_tables.py`
-(`create_all_tables()`), which fans out to the 16 table functions in
-`database/migrations/schema_tables/schema_tables.py`. Run it once against a
-fresh database before first use.
+(`create_all_tables()`), which fans out to the DDL functions in
+`database/migrations/schema_tables/schema_tables.py`. `app.py` calls it on
+startup; it is idempotent and safe to run against existing databases.
 
 ### 2. Build or develop the frontend
 
@@ -420,7 +436,7 @@ project/
 │   ├── migrations/
 │   │   ├── create_tables.py       # create_all_tables() + pdf_data ALTER - run once per DB
 │   │   └── schema_tables/
-│   │       └── schema_tables.py   # DDL for all 16 tables + pdf_data ALTER
+│   │       └── schema_tables.py   # DDL for all tables, triggers, and chat/RAG index
 │   └── operations/                # repositories (CRUD)
 │       ├── auth.py                # create_user / login_user
 │       ├── auth_sessions.py       # refresh-token session persistence
@@ -552,17 +568,19 @@ Templates 1 and 6-11 have no sidebar and paginate normally.
 
 ### Database (`database/`)
 
-`create_all_tables()` (`database/migrations/create_tables.py`) fans out to 16 DDL
-functions in `database/migrations/schema_tables/schema_tables.py`, then runs the
+`create_all_tables()` (`database/migrations/create_tables.py`) fans out to the DDL
+functions in `database/migrations/schema_tables/schema_tables.py`, including the
 idempotent `alter_generated_resumes_add_pdf_data()` (`ALTER TABLE ... ADD COLUMN
 IF NOT EXISTS pdf_data BYTEA`):
 
 - `users`, `auth_sessions` - accounts and refresh-token sessions
+- `credit_wallets`, `credit_transactions`, `ai_usage_events` - credit-only entitlement, append-only ledger, and model usage
 - `resume`, `candidate_profiles`, `job_descriptions` - uploaded source material
 - `resume_templates`, `llm_models` - reference data for the UI picker and LLM bookkeeping
 - `resume_analysis`, `resume_analysis_scores`, `analysis_feedback_items` - per-run scores and structured feedback
 - `analysis_runs`, `workflow_steps`, `llm_requests` - per-run tracing
 - `prompt_versions`, `resume_version`, `generated_resumes` - versioning and rewrite output (LaTeX, Cloudinary preview URL, compiled PDF bytes in `pdf_data`)
+- `kb_documents`, `kb_chunks`, `chat_sessions`, `chat_messages` - career coach knowledge base and saved conversations
 
 Repository functions live in `database/operations/` and are used by the API controllers.
 

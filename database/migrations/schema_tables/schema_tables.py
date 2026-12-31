@@ -530,3 +530,146 @@ def create_credit_wallet_user_trigger():
         conn.execute(guard)
         conn.execute(drop_trigger)
         conn.execute(create_trigger)
+
+
+def create_chat_rag_tables():
+    """Career coach sessions and pgvector knowledge-base index.
+
+    Mirrors database/migrations/chat_rag.sql so create_all_tables() sets up the
+    complete schema; pgvector must be available to the database role.
+    """
+    statements = [
+        text("CREATE EXTENSION IF NOT EXISTS vector"),
+        text("""
+            CREATE TABLE IF NOT EXISTS kb_documents (
+                document_id  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                source       TEXT NOT NULL UNIQUE,
+                title        TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                updated_at   TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """),
+        text("""
+            CREATE TABLE IF NOT EXISTS kb_chunks (
+                chunk_id    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                document_id BIGINT NOT NULL REFERENCES kb_documents(document_id) ON DELETE CASCADE,
+                chunk_index INTEGER NOT NULL,
+                content     TEXT NOT NULL,
+                embedding   vector(768) NOT NULL,
+                UNIQUE (document_id, chunk_index)
+            )
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_kb_chunks_embedding
+            ON kb_chunks USING hnsw (embedding vector_cosine_ops)
+        """),
+        text("""
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                session_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                user_id    BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                title      TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_chat_sessions_user
+            ON chat_sessions (user_id, updated_at DESC)
+        """),
+        text("""
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                message_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                session_id BIGINT NOT NULL REFERENCES chat_sessions(session_id) ON DELETE CASCADE,
+                role       TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content    TEXT NOT NULL,
+                verdict    TEXT NOT NULL DEFAULT 'ok',
+                sources    JSONB NOT NULL DEFAULT '[]'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_session
+            ON chat_messages (session_id, message_id)
+        """),
+    ]
+    with engine.begin() as conn:
+        for statement in statements:
+            conn.execute(statement)
+    print("chat and rag tables created")
+
+
+def create_job_search_tables():
+    """Job search feature - saved searches and scraped listings."""
+    statements = [
+        text("""
+            CREATE TYPE job_board AS ENUM ('indeed', 'glassdoor', 'wellfound');
+        """),
+        text("""
+            CREATE TYPE job_type AS ENUM ('full-time', 'contract', 'internship');
+        """),
+        text("""
+            CREATE TYPE search_frequency AS ENUM ('6h', '24h');
+        """),
+        text("""
+            CREATE TABLE IF NOT EXISTS job_searches (
+                search_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                keywords TEXT NOT NULL,
+                location TEXT DEFAULT '',
+                remote BOOLEAN NOT NULL DEFAULT FALSE,
+                job_type job_type NOT NULL DEFAULT 'full-time',
+                frequency search_frequency NOT NULL DEFAULT '6h',
+                last_run_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_job_searches_user
+            ON job_searches (user_id, created_at DESC)
+        """),
+        text("""
+            CREATE TABLE IF NOT EXISTS job_listings (
+                listing_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                search_id BIGINT REFERENCES job_searches(search_id) ON DELETE SET NULL,
+                board job_board NOT NULL,
+                board_job_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                company TEXT NOT NULL,
+                location TEXT DEFAULT '',
+                description JSONB DEFAULT ''::jsonb,
+                apply_url TEXT DEFAULT '',
+                skills JSONB DEFAULT '[]'::jsonb,
+                salary_min INTEGER,
+                salary_max INTEGER,
+                job_type TEXT DEFAULT '',
+                is_remote BOOLEAN NOT NULL DEFAULT FALSE,
+                scrape_status TEXT NOT NULL DEFAULT 'success',
+                last_scraped_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """),
+        text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_job_listings_board_job_id
+            ON job_listings (board, board_job_id)
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_job_listings_skills
+            ON job_listings USING gin (skills)
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_job_listings_location
+            ON job_listings (location)
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_job_listings_search
+            ON job_listings (search_id)
+        """),
+        text("""
+            CREATE INDEX IF NOT EXISTS idx_job_listings_created_at
+            ON job_listings (created_at DESC)
+        """),
+    ]
+    with engine.begin() as conn:
+        for statement in statements:
+            conn.execute(statement)
+    print("job search tables created")

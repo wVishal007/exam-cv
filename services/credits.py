@@ -67,6 +67,7 @@ def commit_operation(
     *,
     usage: Iterable[Mapping[str, Any]] = (),
     fallback_model_name: str | None = None,
+    default_status: str | None = None,
 ) -> list[int]:
     """Record actual usage and mark the reservation complete.
 
@@ -100,7 +101,11 @@ def commit_operation(
                 credit_amount=credit_amount,
                 model_id=_model_id_for(model_name),
                 estimated_cost=estimated_cost,
-                status=str(stats.get("status") or ("success" if events != [{}] else "reused")),
+                status=str(
+                    stats.get("status")
+                    or default_status
+                    or ("success" if events != [{}] else "reused")
+                ),
                 error_message=stats.get("error_message"),
             )
         )
@@ -115,11 +120,15 @@ def fail_operation(
     fallback_model_name: str | None = None,
 ) -> list[int]:
     """Release a failed operation and persist whatever usage was observed."""
+    observed_usage = list(usage)
     try:
+        if not observed_usage:
+            return []
         return commit_operation(
             reservation,
-            usage=usage,
+            usage=observed_usage,
             fallback_model_name=fallback_model_name,
+            default_status="failed",
         )
     finally:
         release_operation(reservation, reason=reason)

@@ -2,14 +2,20 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import SQLAlchemyError
 
 from api.routes.auth import router as users_route
+from api.routes.chat import router as chat_route
 from api.routes.resume import router as resume_route
+from api.routes.job_search import router as job_search_route
+from app.services.job_search import run_all_searches
 from config.settings import settings
-from database.migrations import create_tables
+from database.migrations.create_tables import create_all_tables
 
 logging.basicConfig(
     level=logging.INFO,
@@ -17,11 +23,32 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+scheduler = AsyncIOScheduler()
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info("Starting %s (%s)", settings.APP_NAME, settings.APP_ENV)
-    yield 
+    try:
+        create_all_tables()
+    except SQLAlchemyError:
+        logger.exception("Database schema setup failed; requests need a reachable database.")
+
+    if settings.SCHEDULER_INTERVAL_HOURS > 0:
+        scheduler.add_job(
+            run_all_searches,
+            trigger=IntervalTrigger(hours=settings.SCHEDULER_INTERVAL_HOURS),
+            id="scheduled_job_search_scrape",
+            replace_existing=True,
+            max_instances=1,
+        )
+        scheduler.start()
+        logger.info(f"Job search scheduler started: scrape every {settings.SCHEDULER_INTERVAL_HOURS} hours")
+
+    yield
+
+    scheduler.shutdown()
+    logger.info("Scheduler shut down") 
 
 
 app = FastAPI(title=settings.APP_NAME, lifespan=lifespan)
@@ -52,6 +79,8 @@ async def api_root():
 
 app.include_router(users_route)
 app.include_router(resume_route)
+app.include_router(chat_route)
+app.include_router(job_search_route)
 
 # Serve the built frontend last so API routes take precedence.
 _here = Path(__file__).resolve().parent

@@ -20,6 +20,6 @@ class _LazyEngine:
 engine = _LazyEngine()
 
 
-# Idempotent schema setup runs whenever the database layer is first imported,
-# including direct route imports in tests and background workers.
-# from database.migrations import create_tables as _create_tables  # noqa: E402,F401
+# Schema setup is idempotent and runs in app.py's lifespan (and can be invoked
+# directly via create_all_tables()). Importing this module must stay offline so
+# tests and CLI tools work without a live database.
