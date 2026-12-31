@@ -4,6 +4,8 @@ import logging
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
+from enum import Enum as PyEnum
+
 from database.db import engine, text
 from app.models.job_search import JobBoard, JobType, SearchFrequency
 from app.scrapers import get_all_scrapers
@@ -22,6 +24,7 @@ def _job_search_to_dict(row) -> dict:
         "frequency": row.frequency,
         "last_run_at": row.last_run_at,
         "created_at": row.created_at,
+        "listings_count": row.get("listings_count", 0) or 0,
     }
 
 
@@ -68,10 +71,15 @@ async def create_job_search(
     return _job_search_to_dict(row)
 
 
+_LISTINGS_COUNT_SQL = """(
+                SELECT COUNT(*) FROM job_listings jl WHERE jl.search_id = js.search_id
+            ) AS listings_count"""
+
+
 async def get_job_search(search_id: int, user_id: int) -> Optional[dict]:
     with engine.connect() as conn:
         row = conn.execute(
-            text("SELECT * FROM job_searches WHERE search_id = :s AND user_id = :u"),
+            text(f"SELECT js.*, {_LISTINGS_COUNT_SQL} FROM job_searches js WHERE js.search_id = :s AND js.user_id = :u"),
             {"s": search_id, "u": user_id},
         ).mappings().first()
     return _job_search_to_dict(row) if row else None
@@ -80,7 +88,7 @@ async def get_job_search(search_id: int, user_id: int) -> Optional[dict]:
 async def get_user_job_searches(user_id: int) -> List[dict]:
     with engine.connect() as conn:
         rows = conn.execute(
-            text("SELECT * FROM job_searches WHERE user_id = :u ORDER BY created_at DESC"),
+            text(f"SELECT js.*, {_LISTINGS_COUNT_SQL} FROM job_searches js WHERE js.user_id = :u ORDER BY js.created_at DESC"),
             {"u": user_id},
         ).mappings().all()
     return [_job_search_to_dict(r) for r in rows]
@@ -88,7 +96,11 @@ async def get_user_job_searches(user_id: int) -> List[dict]:
 
 async def update_job_search(search_id: int, user_id: int, **kwargs) -> Optional[dict]:
     allowed = {"keywords", "location", "remote", "job_type", "frequency"}
-    updates = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    updates = {
+        k: (v.value if isinstance(v, PyEnum) else v)
+        for k, v in kwargs.items()
+        if k in allowed and v is not None
+    }
     if not updates:
         return await get_job_search(search_id, user_id)
 
@@ -98,11 +110,12 @@ async def update_job_search(search_id: int, user_id: int, **kwargs) -> Optional[
 
     with engine.begin() as conn:
         result = conn.execute(
-            text(f"UPDATE job_searches SET {set_clause} WHERE search_id = :s AND user_id = :u RETURNING *"),
+            text(f"UPDATE job_searches SET {set_clause} WHERE search_id = :s AND user_id = :u"),
             updates,
         )
-        row = result.mappings().first()
-    return _job_search_to_dict(row) if row else None
+        if result.rowcount == 0:
+            return None
+    return await get_job_search(search_id, user_id)
 
 
 async def delete_job_search(search_id: int, user_id: int) -> bool:
@@ -132,6 +145,7 @@ async def get_job_listings(
     board: Optional[JobBoard] = None,
     skills: Optional[List[str]] = None,
     salary_min: Optional[int] = None,
+    salary_max: Optional[int] = None,
     page: int = 1,
     per_page: int = 20,
 ) -> Tuple[List[dict], int]:
@@ -166,12 +180,16 @@ async def get_job_listings(
 
     if skills:
         for i, skill in enumerate(skills):
-            conditions.append(f"jl.skills @> :skill{i}")
+            conditions.append(f"jl.skills @> CAST(:skill{i} AS jsonb)")
             params[f"skill{i}"] = json.dumps([skill])
 
     if salary_min is not None:
         conditions.append("(jl.salary_min >= :sm OR jl.salary_max >= :sm)")
         params["sm"] = salary_min
+
+    if salary_max is not None:
+        conditions.append("COALESCE(jl.salary_max, jl.salary_min) <= :smx")
+        params["smx"] = salary_max
 
     where_clause = " AND ".join(conditions)
 
@@ -214,17 +232,19 @@ async def run_scraper_for_search(search: dict) -> int:
 
     all_scraped_jobs = []
 
-    async with asyncio.TaskGroup() as tg:
-        tasks = []
-        for scraper in get_all_scrapers():
-            tasks.append(tg.create_task(scraper.scrape_search(keywords, location, remote)))
-
-        for task in tasks:
-            try:
-                results = await task
-                all_scraped_jobs.extend(results)
-            except Exception as e:
-                logger.error(f"Scraper task failed: {e}")
+    scrapers = get_all_scrapers()
+    try:
+        results = await asyncio.gather(
+            *(scraper.scrape_search(keywords, location, remote) for scraper in scrapers),
+            return_exceptions=True,
+        )
+    finally:
+        await asyncio.gather(*(scraper.client.aclose() for scraper in scrapers), return_exceptions=True)
+    for scraper, result in zip(scrapers, results):
+        if isinstance(result, Exception):
+            logger.error(f"Scraper {scraper.board} failed: {result}")
+        else:
+            all_scraped_jobs.extend(result)
 
     if not all_scraped_jobs:
         logger.info(f"No jobs found for search {search['search_id']}: '{keywords}'")
@@ -254,7 +274,8 @@ async def run_scraper_for_search(search: dict) -> int:
                         job_type, is_remote, scrape_status, last_scraped_at
                     ) VALUES (
                         :search_id, :board, :board_job_id, :title, :company, :location,
-                        :description, :apply_url, :skills, :salary_min, :salary_max,
+                        CAST(:description AS jsonb), :apply_url, CAST(:skills AS jsonb),
+                        :salary_min, :salary_max,
                         :job_type, :is_remote, :scrape_status, :last_scraped_at
                     )
                 """),
@@ -264,10 +285,10 @@ async def run_scraper_for_search(search: dict) -> int:
                     "board_job_id": scraped.board_job_id,
                     "title": scraped.title[:255],
                     "company": scraped.company[:255],
-                    "location": scraped.location[:255],
-                    "description": scraped.description,
-                    "apply_url": scraped.apply_url[:500],
-                    "skills": scraped.skills,
+                    "location": (scraped.location or "")[:255],
+                    "description": json.dumps(scraped.description or ""),
+                    "apply_url": (scraped.apply_url or "")[:500],
+                    "skills": json.dumps(scraped.skills or []),
                     "salary_min": scraped.salary_min,
                     "salary_max": scraped.salary_max,
                     "job_type": scraped.job_type,

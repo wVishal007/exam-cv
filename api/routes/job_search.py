@@ -1,7 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from typing import List, Optional
+from typing import Optional
 
-from api.controllers.auth import get_current_user_id
 from api.routes.auth import get_current_user
 from app.services.job_search import (
     create_job_search,
@@ -145,11 +144,12 @@ async def list_all_jobs(
     board: Optional[JobBoard] = Query(None),
     skills: Optional[str] = Query(None),
     salary_min: Optional[int] = Query(None),
+    salary_max: Optional[int] = Query(None),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
     user_id: int = Depends(get_current_user),
 ):
-    skill_list = skills.split(",") if skills else None
+    skill_list = [s.strip() for s in skills.split(",") if s.strip()] if skills else None
     listings, total = await get_job_listings(
         user_id=user_id,
         keywords=keywords,
@@ -159,6 +159,7 @@ async def list_all_jobs(
         board=board,
         skills=skill_list,
         salary_min=salary_min,
+        salary_max=salary_max,
         page=page,
         per_page=per_page,
     )

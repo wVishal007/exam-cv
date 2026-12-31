@@ -602,13 +602,22 @@ def create_job_search_tables():
     """Job search feature - saved searches and scraped listings."""
     statements = [
         text("""
-            CREATE TYPE job_board AS ENUM ('indeed', 'glassdoor', 'wellfound');
+            DO $$ BEGIN
+                CREATE TYPE job_board AS ENUM ('indeed', 'glassdoor', 'wellfound');
+            EXCEPTION WHEN duplicate_object THEN NULL;
+            END $$;
         """),
         text("""
-            CREATE TYPE job_type AS ENUM ('full-time', 'contract', 'internship');
+            DO $$ BEGIN
+                CREATE TYPE job_type AS ENUM ('full-time', 'contract', 'internship');
+            EXCEPTION WHEN duplicate_object THEN NULL;
+            END $$;
         """),
         text("""
-            CREATE TYPE search_frequency AS ENUM ('6h', '24h');
+            DO $$ BEGIN
+                CREATE TYPE search_frequency AS ENUM ('6h', '24h');
+            EXCEPTION WHEN duplicate_object THEN NULL;
+            END $$;
         """),
         text("""
             CREATE TABLE IF NOT EXISTS job_searches (
@@ -636,7 +645,7 @@ def create_job_search_tables():
                 title TEXT NOT NULL,
                 company TEXT NOT NULL,
                 location TEXT DEFAULT '',
-                description JSONB DEFAULT ''::jsonb,
+                description JSONB DEFAULT '""'::jsonb,
                 apply_url TEXT DEFAULT '',
                 skills JSONB DEFAULT '[]'::jsonb,
                 salary_min INTEGER,

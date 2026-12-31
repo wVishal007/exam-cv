@@ -39,6 +39,11 @@ langchain-google-genai>=2.0.0  # langchain-core is pulled in transitively
 # --- Scheduler ---
 apscheduler>=3.10.0
 
+# --- Job board scrapers ---
+httpx>=0.27.0
+selectolax>=1.0.0
+tenacity>=8.2.0
+
 # --- Optional: alternate LLM providers ---
 # Only used by extras/llms/mistral.py and extras/llms/nvidia.py, which app.py
 # never imports. Uncomment to run those harnesses locally.

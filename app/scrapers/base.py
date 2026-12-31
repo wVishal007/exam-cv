@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -8,13 +9,19 @@ from typing import List, Optional
 from urllib.parse import urljoin, urlparse, parse_qs
 
 import httpx
-from selectolax.parser import HTMLParser
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
 from tenacity import retry, stop_after_attempt, wait_exponential_jitter, retry_if_exception_type
 
-from app.config import settings
+from config.settings import settings
 from app.models.job_search import JobBoard
 
 logger = logging.getLogger(__name__)
+
+
+def stable_job_id(board: str, *parts: str) -> str:
+    """Build a deterministic board job id (unlike hash(), stable across processes)."""
+    digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    return f"{board}_{digest}"
 
 
 @dataclass

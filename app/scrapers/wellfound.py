@@ -1,10 +1,10 @@
 import re
 from typing import List, Optional
-from urllib.parse import urlencode, urlparse, parse_qs
+from urllib.parse import urlencode, urljoin, urlparse, parse_qs
 
-from selectolax.parser import HTMLParser
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
-from app.scrapers.base import BaseScraper, ScrapedJob
+from app.scrapers.base import BaseScraper, ScrapedJob, stable_job_id
 from app.models.job_search import JobBoard
 
 
@@ -66,7 +66,7 @@ class WellfoundScraper(BaseScraper):
                     location_el = parent.css_first("[data-test='JobLocation'], .job-location")
                     location = self.clean_text(location_el.text()) if location_el else ""
 
-                job_id = f"wellfound_{hash(href) % 1000000}"
+                job_id = stable_job_id("wellfound", href)
                 full_text = f"{title} {company} {location}"
 
                 jobs.append(ScrapedJob(
@@ -114,7 +114,7 @@ class WellfoundScraper(BaseScraper):
         full_text = f"{title} {company} {location} {summary_text} {salary_text}"
 
         if not job_id:
-            job_id = f"wellfound_{hash(title + company + location) % 1000000}"
+            job_id = stable_job_id("wellfound", title, company, location)
 
         return ScrapedJob(
             board_job_id=job_id,
@@ -139,7 +139,7 @@ class WellfoundScraper(BaseScraper):
             qs = parse_qs(parsed.query)
             if "jobId" in qs:
                 return f"wellfound_{qs['jobId'][0]}"
-        return f"wellfound_{hash(url) % 1000000}"
+        return stable_job_id("wellfound", url)
 
     def parse_job_detail(self, html: str, url: str) -> Optional[ScrapedJob]:
         tree = HTMLParser(html)

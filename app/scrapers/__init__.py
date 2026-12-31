@@ -1,3 +1,5 @@
+from typing import List
+
 from app.scrapers.base import BaseScraper, ScrapedJob
 from app.scrapers.indeed import IndeedScraper
 from app.scrapers.glassdoor import GlassdoorScraper
