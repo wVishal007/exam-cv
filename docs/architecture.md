@@ -1,613 +1,664 @@
 # Architecture
 
-This document describes how the AI Resume Analyzer is put together: the
-runtime processes, the request lifecycles, the layering, and the data and
-template subsystems. It is derived from the source on disk; where behaviour is
-subtle or surprising it points at the exact file and line.
+This document is the source-of-truth architecture review for the current
+`exam-cv` backend. It covers the HTTP API, the LangGraph workflow, the three
+AI operations (Analyze, Deep Match, and Rewrite), persistence, authentication,
+credits, templates, and PDF generation.
 
-For installation, endpoint-by-endpoint usage, and configuration values see
-[`../README.md`](../README.md). For the frontend see `frontend/` (out of scope
-here).
+The code has more than one generation of documentation. In particular, the
+current analyzer output is **flat**, not the older nested
+`job_vs_resume_analysis_class` shape. The request flows and schemas below follow
+the Python files in this repository, not the older examples in `README.md`.
 
----
+## 1. System at a glance
 
-## 1. What the system is
+The service accepts a PDF resume and an optional job description. It can:
 
-A resume analysis, job-matching, and rewriting service. A user uploads a PDF
-resume (optionally with a job description), receives a scored analysis, and can
-have the resume rewritten into one of eleven LaTeX templates and compiled to a
-PDF.
+1. produce a compact ATS/readiness analysis;
+2. run an opt-in, detailed job-description match; and
+3. rewrite the resume into one of eleven LaTeX templates and compile a PDF.
 
-It ships four entry points:
+The primary runtime is a FastAPI process. The browser frontend is not tracked in
+this repository (`.gitignore` excludes `frontend/`), but `app.py` can serve a
+built `frontend/dist` directory when one is supplied by the deployment.
 
-| Entry point | File | Role |
+### Entry points
+
+| Entry point | File | Current role |
 |---|---|---|
-| Web API | `app.py` | FastAPI app; the primary interface. Also serves the built SPA. |
-| Web UI | `frontend/` | React 19 + Vite SPA (separate process/artifact). |
-| CLI | `extras/main.py` | Local file-dialog flow over the same workflow. |
-| Experimentation harness | `extras/local_workflow.py` | Single-file copy of the LangGraph pipeline. |
+| Web API | `app.py` | FastAPI application, CORS, health routes, routers, and optional static SPA mount. |
+| Web UI | `frontend/` | External/ignored React application; not present in this clone. |
+| Local CLI | `extras/main.py` | Legacy file-dialog experiment. It is not part of the API import closure and is out of sync with the current graph input contract. |
+| Experimentation GUI | `extras/local_workflow.py` | Legacy single-file graph/GUI experiment. Its node wrappers still expect older agent return shapes and should not be treated as a production-equivalent runner without updating them. |
+| Template seeder | `extras/data/resume_templates/seed_templates.py` | Manual PostgreSQL seed for the template catalog. |
 
-`app.py` and `extras/main.py` both drive the LangGraph workflow in `graphs/`; the
-LLM agents, templates, and guidelines are shared.
+`extras/` also contains deprecated templates, alternate provider clients, an
+empty candidate-profile stub, and a fully commented-out v2 schema. None of those
+extras are imported by `app.py`.
 
-> Standalone scripts and dead modules live in `extras/` (see
-> [`../extras/README.md`](../extras/README.md)). None of them are imported by
-> `app.py`; the API's import closure is unaffected.
-
----
-
-## 2. System context
+## 2. Components and dependency direction
 
 ```mermaid
 flowchart LR
-    subgraph Client
-        Browser[React SPA<br/>frontend/dist]
-    end
-
-    subgraph Server["FastAPI process (app.py)"]
-        API[api/routes + api/controllers]
-        Graph[graphs/ LangGraph]
-        Agents[agents/]
-        Templates[data/resume_templates + utils/mapping]
-        DBLayer[database/operations]
-    end
-
-    subgraph External
-        Gemini[(Google Gemini)]
-        PG[(PostgreSQL)]
-        Tex[[pdflatex binary]]
-        Fitz[[PyMuPDF / fitz]]
-        Cloud[(Cloudinary)]
-    end
-
-    Browser -->|HTTP + Bearer JWT| API
-    API --> Graph
-    Graph --> Agents --> Gemini
-    Graph --> Templates
-    API --> DBLayer --> PG
-    API --> Tex
-    API --> Fitz
-    API --> Cloud
+    Client[Browser or HTTP client] --> API[api/routes]
+    API --> Controllers[api/controllers]
+    Controllers --> Graph[graphs/ LangGraph]
+    Graph --> Agents[agents/]
+    Agents --> LLM[llms/gemini.py]
+    LLM --> Gemini[Google Gemini]
+    Graph --> Templates[data/resume_templates + utils/mapping]
+    API --> Repositories[database/operations]
+    Repositories --> DB[(PostgreSQL)]
+    API --> Credits[services/credits.py]
+    Credits --> DB
+    API --> PDF[utils/latex_compiler.py + utils/pdf_preview.py]
+    PDF --> Cloudinary[(Cloudinary preview)]
+    API --> Auth[api/controllers/auth.py + utils/jwt.py]
+    Auth --> DB
 ```
 
-Three of those dependencies are *local-process* dependencies worth calling out
-because they dominate deployability: `pdflatex` is invoked as a subprocess,
-`fitz` (PyMuPDF) renders previews in-process, and the compiled PDF is persisted
-in PostgreSQL (`generated_resumes.pdf_data`) while LaTeX/PNG intermediates are
-written to the system temp directory. See
-[§12](#12-runtime-infrastructure-assumptions).
+The intended dependency direction is:
 
----
-
-## 3. Layering and dependency direction
-
-The backend follows a one-directional call chain:
-
-```
+```text
 app.py
-  └─ api/routes/*            HTTP surface: parsing, auth dependency, status codes
-       └─ api/controllers/*  business logic / orchestration
-            ├─ graphs/*       LangGraph workflow (nodes, state, compilation)
-            │    └─ agents/*  LLM wrappers
-            │         └─ llms/*        provider clients
-            │              └─ models/* structured output schemas
-            ├─ database/operations/*   repositories (raw SQL)
-            │    └─ database/db.py     engine
-            └─ utils/*        jwt, latex, pdf, mapping, candidate extraction
+  -> api/routes/*          HTTP parsing, dependencies, status mapping
+       -> api/controllers/* orchestration and error mapping
+            -> graphs/*     workflow state and node orchestration
+                 -> agents/* provider-specific structured-model wrappers
+                      -> llms/* provider clients and usage callbacks
+            -> database/operations/* raw-SQL repositories
+                 -> database/db.py lazy SQLAlchemy engine
+            -> services/credits.py reservation and usage accounting
+            -> utils/*      PDF, LaTeX, JWT, identity, and template helpers
 ```
 
-Rules the code follows:
+Routes contain HTTP concerns; controllers contain application orchestration;
+repositories contain SQL; workflow nodes contain graph behavior. There is no
+separate service layer for resume analysis yet—`services/` currently contains
+the credit accounting service.
 
-- **Routes do not contain business logic.** `api/routes/resume.py` parses the
-  multipart upload, resolves the authenticated `user_id`, and delegates to
-  `api/controllers/resume.py`.
-- **Controllers own the workflow invocation and persistence.** They call the
-  compiled graph, then write rows via `database/operations/`.
-- **Repositories are the only code that talks SQL.** They import `text` and
-  `engine` from `database/db.py`.
-- **`utils/` is a leaf.** Nothing in `utils/` imports from `api/`.
+### Import-time and startup behavior
 
-### Module import graph (and import-time side effects)
+The current startup behavior is intentionally lazy in several places:
 
-Several modules do real work at import time, which matters for startup order and
-cold-start cost:
+- `config/settings.py` constructs `Settings` at import and requires a non-empty
+  `JWT_SECRET_KEY`. If `OTP_HASH_SECRET` is empty, it falls back to the JWT
+  secret (`config/settings.py:91-98`).
+- `database/db.py` exposes a lazy engine proxy. The actual SQLAlchemy engine is
+  created on first database use, not merely by importing the module.
+- `llms/gemini.py` caches provider clients by `(model_name, max_tokens)`. Model
+  registry rows are inserted/looked up through `get_or_create_model` when a
+  model ID is requested, rather than for every provider-client construction.
+- Agent model wrappers are lazy singletons protected by locks
+  (`agents/analyzer_agent.py`, `agents/deep_match_agent.py`, and
+  `agents/resume_rewrite_agent.py`).
+- `utils/mapping.py` eagerly imports all eleven template modules when the graph
+  is imported.
+- `utils/cloudinary_upload.py` configures the process-wide Cloudinary SDK at
+  import through `config/cloudinary.py`.
+- `app.py` imports `database.migrations.create_tables` but does **not** call
+  `create_all_tables()`. Schema creation is a separate manual deployment step.
 
-- `database/db.py:3` — creates the SQLAlchemy engine with `echo=True` and prints
-  `"connected"`.
-- `llms/gemini.py:6` — constructs the `ChatGoogleGenerativeAI` client.
-- `models/classes.py` / `llms/gemini.py:22` — `gemini.register()` calls
-  `get_or_create_model(...)`, which performs an **INSERT/upsert against the
-  database at import time**. Importing the LLM layer therefore requires a live,
-  migrated database.
-- `utils/mapping.py:10` — eagerly imports all eleven `template_*.py` modules.
-- `graphs/nodes.py:78` — instantiates the singleton `ResumeAgent(analyzer,
-  rewrite)`.
+## 3. HTTP API surface
 
-Because `app.py` imports the routers, which import controllers → graphs →
-agents → llms, **booting the server touches the database and all templates**.
+Protected resume and profile endpoints use the bearer access token returned by
+login; `/templates` is public. The auth route module defines the request models
+inline; `extras/models/schemas/auth.py` is unused.
 
----
+### Application and authentication routes
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/health` | No | Liveness response. |
+| GET | `/api` | No | API root message. |
+| POST | `/auth/register` | No | Register and send an email-verification OTP. |
+| POST | `/add/user` | No | Backward-compatible registration alias. |
+| POST | `/auth/verify-email` | No | Verify an email OTP. |
+| POST | `/auth/resend-verification-otp` | No | Resend verification OTP with cooldown/account-enumeration protections. |
+| POST | `/auth/login` | No | Verify credentials and issue access/refresh tokens. |
+| POST | `/login/user` | No | Backward-compatible login alias. |
+| POST | `/auth/refresh` | No | Rotate a refresh token and issue a new token pair. |
+| POST | `/auth/logout` | No | Revoke the session identified by a refresh token. |
+| POST | `/auth/forgot-password` | No | Send a password-reset OTP without revealing account existence. |
+| POST | `/auth/reset-password` | No | Reset password, consume OTP, and revoke existing sessions. |
+| GET | `/auth/me` | Bearer | Return `user_id`, credit entitlement, and available credits. |
+| GET | `/my/profile` | Bearer | Backward-compatible profile alias with the same payload. |
+
+### Resume routes
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| POST | `/analyze_resume` | Bearer | Multipart PDF + optional `job_description`; run compact Analyze and persist the result. |
+| POST | `/deep_match` | Bearer | Multipart optional PDF + `analysis_id` + required `job_description`; run detailed match without persisting the detailed result. |
+| POST | `/rewrite_resume` | Bearer | Multipart PDF + `template_id` + optional JD/analysis reuse; run Analyze/Rewrite and persist a generated resume. |
+| GET | `/analysis-history` | Bearer | List compact analyses for the authenticated user. |
+| GET | `/rewrite-history` | Bearer | List generated resumes and their preview/metadata. |
+| GET | `/generated-rewrites/{new_resume_id}/pdf` | Bearer | Download the exact generated PDF, owner-checked. |
+| GET | `/generated-resumes/{resume_id}/pdf` | Bearer | Deprecated lookup of the newest render for a source resume. |
+| GET | `/templates` | No | List template rows from `resume_templates`. |
+
+There is no `GET /resumes` route in the current backend.
 
 ## 4. Request lifecycles
 
-### 4.1 `POST /analyze_resume` (analysis only, `scope=1`)
+### 4.1 Compact Analyze: `POST /analyze_resume`
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant R as api/routes/resume.py
-    participant P as utils/pdf_read
-    participant DB as database/operations
-    participant G as graphs workflow
+    participant P as utils/pdf_read.py
+    participant K as api/controllers/resume.py
+    participant G as graphs/resume_workflow.py
     participant L as Gemini
+    participant D as database/operations
 
-    C->>R: multipart file + job_description (Bearer)
-    R->>R: get_current_user -> user_id
-    R->>P: extract_resume_text(temp_path)
-    P-->>R: {resume_data, file_name}
-    R->>DB: upload_resume(user_id, raw_text, file_name)
-    DB-->>R: resume_id
-    R->>G: workflow.invoke(scope=1)
-    G->>L: analyzer_model.invoke(prompt)
-    L-->>G: analyzer_output
-    G-->>R: ats_score, feedback, ...
-    R->>DB: create_analysis(resume_id, ...)
-    R-->>C: {resume_id, ats_score, feedback, suggestions,<br/>job_vs_resume_analysis, analysis_match_score}
+    C->>R: PDF + optional job_description + Bearer
+    R->>R: reserve_credit(user_id, "analyze")
+    R->>P: save temporary upload and extract text
+    P-->>R: resume_text, file_name
+    R->>K: analyze_resume(data, job_description)
+    K->>G: invoke(scope=1, compact guidelines)
+    G->>L: structured CoreAnalysisOutput
+    L-->>G: ats_score, feedback, suggestions, JD fields
+    G-->>K: compact analysis + ai_usage
+    K-->>R: response with usage removed from public payload
+    R->>D: save_analysis_result (resume + analysis transaction)
+    R->>D: commit_operation (usage ledger)
+    R-->>C: resume_id, analysis_id, scores, and prose feedback
 ```
 
-Steps (`api/routes/resume.py:23-68`):
+Important details:
 
-1. The upload is streamed to a `tempfile.NamedTemporaryFile` (`:29`).
-2. An empty `job_description` is replaced with a default tailoring prompt
-   (`:34-35`).
-3. `utils.pdf_read.extract_resume_text` (`utils/pdf_read.py:29`) concatenates
-   per-page text with `pypdf`. Empty/scanned PDFs raise `ValueError` (`:42`).
-4. `upload_resume` inserts a `resumes` row and returns `resume_id` via
-   `RETURNING` (`database/operations/upload_resume.py:4`).
-5. The graph runs with `scope=1`, stopping after analysis.
-6. The analysis is persisted, then a flat JSON body is returned.
-7. The temp file is always removed in a `finally` (`:67-68`).
+- The route validates only the filename suffix (`.pdf`) and non-empty content;
+  it reads the upload into memory and writes a temporary file
+  (`api/routes/resume.py:38-55`).
+- `utils/pdf_read.py` uses `pypdf` and concatenates page text. Empty extraction,
+  including a scanned/image-only PDF, raises `ValueError` and becomes HTTP 400.
+- The controller supplies `COMPACT_ANALYSIS_GUIDELINES` and a default JD marker
+  when no real JD is provided (`api/controllers/resume.py`).
+- The graph runs only the `analyze` node because `scope=1` routes directly to
+  `END`.
+- `save_analysis_result` inserts the `resumes` and `resume_analysis` rows in one
+  transaction (`database/operations/resume_flow.py`).
+- The public response contains `resume_id`, `analysis_id`,
+  `has_job_description`, `ats_score`, `feedback`, `suggestions`,
+  `job_vs_resume_analysis` (a string), and `analysis_match_score` (an integer).
+  `ai_usage` is consumed for accounting and is not returned.
 
-### 4.2 `POST /rewrite_resume` (analysis + rewrite, `scope=2`)
+### 4.2 Detailed Deep Match: `POST /deep_match`
 
-Same prefix, then the rewrite branch (`api/routes/resume.py:70-156`):
+Deep Match is a standalone node invocation, not an additional edge in the
+compiled Analyze/Rewrite graph.
 
-1. `template_id` (a **form field**, required) is passed to the controller as the
-   graph's `resume_format` (`:98`). This rename at the HTTP boundary is the
-   source of a recurring confusion: the field is `template_id`, the state key is
-   `resume_format`.
-2. The graph runs both nodes and returns `latex_code`.
-3. A random `artifact_id` names the scratch PDF, TeX source, preview PNG, and
-   Cloudinary `public_id`, so retries and concurrent requests cannot overwrite
-   each other. `generate_pdf_from_latex(...)` compiles with a hard timeout.
-4. `generate_pdf_preview(...)` renders page 1 to a PNG with PyMuPDF.
-5. `upload_resume_preview(...)` uploads that PNG under the unique public id and
-   returns a secure URL.
-6. `save_rewrite_result(...)` inserts the `resumes`, `resume_analysis`, and
-   `generated_resumes` rows in **one transaction**. Nothing is persisted when
-   any earlier artifact step fails.
-7. Response adds `pdf_url` (`/generated-rewrites/{new_resume_id}/pdf`),
-   `preview_img_url`, and `new_resume_id`.
+1. The route reserves a `deep_match` credit operation.
+2. If `analysis_id` is supplied, it loads that analysis and its raw resume text
+   through an owner-scoped query. Otherwise, an uploaded PDF is required.
+3. The controller rejects an empty JD and invokes `deep_match` with the full
+   `data/guidelines.py` document.
+4. The model returns `DeepMatchOutput`: a fit score, detailed feedback, matching,
+   missing, weakly demonstrated, and do-not-add-without-evidence keyword lists,
+   prioritized issue lists, strengths, and recommended positioning.
+5. Usage is committed, but the detailed result is **not inserted into
+   `resume_analysis` or a detail table**. The response echoes the supplied
+   `analysis_id` when one was provided; an uploaded-only Deep Match has no new
+   persisted analysis ID.
 
-### 4.3 `GET /generated-rewrites/{new_resume_id}/pdf`
+This is the main extension point for richer, reusable analysis results.
 
-`get_generated_rewrite_pdf_route` loads `generated_resumes.pdf_data` from
-PostgreSQL (joining `resumes` to confirm the row belongs to the authenticated
-`user_id`)
-and returns it as a `Response` with `Content-Disposition: attachment`, or 404s.
-It reads **durable database storage**, not the local filesystem — so it survives
-ephemeral, multi-instance hosts ([§12](#12-runtime-infrastructure-assumptions)).
-
-### 4.4 Auth endpoints
-
-`api/routes/auth.py` — `POST /add/user`, `POST /login/user`, `GET /my/profile`.
-See [§6](#6-auth-and-session-model).
-
----
-
-## 5. HTTP API surface
-
-| Method | Path | Auth | Handler | Persists |
-|---|---|---|---|---|
-| POST | `/add/user` | — | `api/routes/auth.py:17` | `users` |
-| POST | `/login/user` | — | `api/routes/auth.py:22` | `auth_sessions` |
-| GET | `/my/profile` | Bearer | `api/routes/auth.py:27` | — (returns `{user_id}` only) |
-| POST | `/analyze_resume` | Bearer | `api/routes/resume.py:24` | `resumes`, `resume_analysis` |
-| POST | `/rewrite_resume` | Bearer | `api/routes/resume.py:71` | `resumes`, `resume_analysis`, `generated_resumes` (incl. `pdf_data`) |
-| GET | `/generated-rewrites/{new_resume_id}/pdf` | Bearer | `get_generated_rewrite_pdf_route` | — (reads the exact `generated_resumes.pdf_data`) |
-| GET | `/generated-resumes/{resume_id}/pdf` | Bearer | `get_generated_resume_pdf_route` | deprecated alias: newest render for a source resume |
-| GET | `/templates` | — | `api/routes/resume.py:196` | — |
-| GET | `/analysis-history` | Bearer | `api/routes/resume.py:159` | — |
-| GET | `/rewrite-history` | Bearer | `api/routes/resume.py:166` | — |
-
-`GET /resumes` is referenced in the frontend but **not implemented**.
-
-### Response-shape trap
-
-`job_vs_resume_analysis` is a **string** and `analysis_match_score` is its
-**top-level sibling**. The Pydantic model nests them
-(`models/structured_outputs.py:3-11` as `job_vs_resume_analysis_class`), but
-`graphs/nodes.py:91-92` flattens the object on the way out of the graph:
-
-```python
-"job_vs_resume_analysis": response.job_vs_resume_analysis.job_analysis_feed_back,
-"analysis_match_score":    response.job_vs_resume_analysis.analysis_match_score,
-```
-
-Consumers that expect the nested object silently read `undefined`. The same
-flattening is duplicated in `extras/local_workflow.py`.
-
----
-
-## 6. Auth and session model
-
-Implemented in `api/controllers/auth.py` over `utils/jwt.py`,
-`utils/token_hash.py`, and `database/operations/auth*.py`.
-
-- **Registration** (`:26`) hashes the password with `pwdlib`'s recommended
-  Argon2 hasher (`:28-30`) and inserts a `users` row.
-- **Login** (`:58`) verifies the password, then mints:
-  - an **access token** (HS256, `type="access"`, default 300 min);
-  - a **refresh token** (`type="refresh"`, default 7 days).
-  Only a **SHA-256 hash** of the refresh token is stored, in `auth_sessions`
-  (`:92-101`), which also captures device/IP/user-agent and an expiry.
-- **Bearer guard** `get_current_user` (`:119`) decodes the JWT, requires
-  `type == "access"`, and returns `int(sub)` — the `user_id` every protected
-  route depends on.
-- **Refresh** `refresh_access_token` (`:155`) exists and is fully implemented
-  (validates DB session, checks revocation and expiry, re-verifies the JWT) but
-  **no route calls it**. `TOKEN_HASH` is SHA-256, so it is a lookup key, not a
-  password hash.
-- **Logout** (`:240`) is idempotent and revokes the session.
-
-Token claims are `sub` (stringified user id), `type`, and `exp`
-(`utils/jwt.py:15-19`). Signing key and algorithm come from
-`settings.JWT_SECRET_KEY` / `settings.JWT_ALGORITHM`.
-
-> Note: an empty `JWT_SECRET_KEY` default (`config/settings.py:15`) means the
-> server will happily sign with an empty secret if the env var is missing. Set
-> it in every environment.
-
----
-
-## 7. LangGraph workflow
-
-Compiled in `graphs/resume_workflow.py`:
+### 4.3 Rewrite: `POST /rewrite_resume`
 
 ```mermaid
 flowchart LR
-    S([START]) --> A["analyze"]
-    A --> C{conditional_node<br/>on scope}
-    C -->|scope == 1| E([END])
-    C -->|scope != 1| R["rewrite"]
-    R --> E
+    Upload[PDF upload] --> Extract[pypdf text extraction]
+    Extract --> Reuse{analysis_id supplied?}
+    Reuse -->|yes, owner + normalized text match| Skip[Analyze node returns saved analysis]
+    Reuse -->|no| Analyze[Analyze node calls Gemini]
+    Skip --> Rewrite[Rewrite node calls Gemini]
+    Analyze --> Rewrite
+    Rewrite --> Assemble[template assemble with extracted candidate identity]
+    Assemble --> Compile[pdflatex in a fresh temp directory]
+    Compile --> Preview[PyMuPDF page-1 PNG]
+    Preview --> UploadPreview[Cloudinary upload]
+    UploadPreview --> Save[resume/analysis/generated rows in one transaction]
+    Save --> Response[generated IDs + PDF URL + preview URL]
 ```
 
-- **State** — `graphs/agent_states.py` defines `agentState` as a `TypedDict`
-  carrying `data`, `guidelines`, `job_description`, `scope`, `resume_format`,
-  the analysis outputs, and `latex_code`.
-- **`analyze`** (`graphs/nodes.py:80`) calls `ResumeAgent.analyze_resume` with a
-  prompt that embeds the 30-section guidelines, the resume text, and the JD.
-- **`conditional_node`** (`:120`) routes to `"end"` when `scope == 1`, else
-  `"rewrite"`.
-- **`rewrite`** (`:96`) looks up `template_map` / `format_rules_map` for the
-  chosen template, calls the rewriter, extracts candidate identity from the
-  **original** text via `extract_candidate_info`, and reassembles the final
-  LaTeX with `assemble_map[...](latex_code, info=info)`. It returns
-  `max(original_ats, rewritten_ats)`.
+The route always requires a new PDF upload, even when reusing an analysis. If
+`analysis_id` is present, it verifies ownership, optional `source_resume_id`, and
+normalized equality between the stored raw text and the uploaded text before
+passing the saved compact analysis into the graph (`api/routes/resume.py:216-237`).
 
-The controller (`api/controllers/resume.py`) wraps invocation in a broad
-`try/except`: analysis swallows exceptions and returns
-`{"message": "resume analysis failed", "success": False}` (`:22-26`) — which is
-*not* the documented response shape — while rewrite re-raises (`:53-55`).
+The rewrite node:
 
-`extras/local_workflow.py` re-implements the same graph in one file for isolated
-experimentation; `extras/main.py` drives the workflow directly (and references
-`graphs.resume_workflow`, the actual module name).
+- validates `template_id` against `template_map`;
+- sends the original text, compact feedback, selected template, and rewrite
+  guidelines to the rewrite model;
+- extracts candidate identity from the original text with
+  `utils/candidate_info.py`;
+- calls the template's `assemble(..., info=...)` function; and
+- returns `max(original_ats_score, rewritten_ats_score)` plus LaTeX and rewrite
+  change metadata (`graphs/nodes.py:160-188`).
 
----
+After the graph returns, the route compiles the PDF, renders page one, uploads
+the preview, and calls `save_rewrite_result`. With a reused analysis, no duplicate
+source resume or compact analysis is inserted; the generated row links to the
+original source resume, and the existing analysis is reused logically. There is
+no generated-to-analysis foreign key. Without reuse, both source rows are
+inserted in the same transaction as the generated row.
 
-## 8. LLM layer
+The exact generated PDF is stored in `generated_resumes.pdf_data` and served by
+`GET /generated-rewrites/{new_resume_id}/pdf`. The legacy source-ID route returns
+the newest generated row for that source.
 
-`llms/gemini.py` builds a `ChatGoogleGenerativeAI` client and registers it as a
-`BaseLLM` (`models/classes.py`). `BaseLLM.register()` upserts a row into
-`llm_models` and stores the returned `model_id`; agents expose that id
-(`analyzer_model_id`, `rewrite_model_id`) so analyses and generated resumes can
-record which model produced them.
+## 5. AI contracts and prompts
 
-Structured output uses `with_structured_output` against Pydantic schemas in
-`models/structured_outputs.py`:
+### 5.1 Compact Analyze
 
-- `analyzer_output` → `ats_score`, `feedback`, `suggestions`, and a nested
-  `job_vs_resume_analysis_class`.
-- `rewrite_output` → `ats_score`, `latex_code`.
+`models/structured_outputs.py::CoreAnalysisOutput` is the current analyzer
+schema. It contains only:
 
-Mistral and NVIDIA clients exist (`llms/mistral.py`, `llms/nvidia.py`) as
-alternates; the agents currently import Gemini. API keys are read by the
-provider SDKs from `os.environ`, which `config/settings.py:32-40` populates from
-the centralized `Settings`.
+- `ats_score`: integer 1–100;
+- `feedback`: short prose, at most 90 words by prompt description;
+- `suggestions`: three to five concrete improvements, at most 90 words by prompt
+  description;
+- `job_vs_resume_analysis`: a string, at most 60 words by prompt description;
+- `analysis_match_score`: integer 0–100.
 
----
+There is no nested JD object in this schema. `graphs/nodes.py:105-112` copies
+these fields directly into graph state. When no JD is present, the prompt asks
+the model to set the match score to `0` and say that no job matching was
+performed (`graphs/nodes.py:36-49`). Consequently, the current API uses `0` for
+both “not assessed” and a genuine zero match; a future contract should consider
+a nullable score plus `has_job_description`.
 
-## 9. Template subsystem
+The fast path uses the condensed rules in `data/compact_guidelines.py`, not the
+full 31-section guideline document. The full document remains the Deep Match
+prompt input.
 
-The most bespoke part of the codebase. Each `data/resume_templates/template_N.py`
-exposes `format`, `format_rules`, `assemble`, and `img_preview`.
+### 5.2 Deep Match
 
-### 9.1 Structure of a template
+`DeepMatchOutput` is the richest current schema. It includes:
 
-- **`LOCKED_TOP`** (`template_1.py:33`) — `\documentclass`, preamble, macros,
-  and a header containing `@@FULLNAME@@` / `@@HEADER_CONTENT@@` tokens. The
-  model is told never to change it.
-- **`BODY_MARK` + `BODY`** — the only region the model rewrites.
-- **`format`** — `LOCKED_TOP + BODY`, pasted into the rewrite prompt.
-- **`format_rules`** — strict rules the model must follow for valid LaTeX.
-- **`assemble(model_output, info=None)`** — discards whatever the model produced
-  for the top and re-attaches the locked preamble plus a header rendered from
-  `info`.
+- `analysis_match_score` and `job_analysis_feedback`;
+- `matching_keywords`, `missing_keywords`,
+  `weakly_demonstrated_keywords`, and `do_not_add_without_evidence`;
+- `key_strengths`, `high_priority_issues`, `medium_priority_issues`, and
+  `low_priority_issues`;
+- `recommended_positioning`.
 
-### 9.2 Per-call identity (why templates are shareable)
+The prompt asks for evidence-based classifications, but the schema stores term
+lists rather than structured evidence spans or citations for each term. That is
+a useful place to add verifiable provenance.
 
-Historically each template baked a module-level `INFO` dict into its header at
-import time, so every user's resume showed the template author's name. Identity
-is now supplied **per call**: `graphs/nodes.py:107` extracts it from the
-uploaded resume and passes it to `assemble`. Shared logic lives once in
-`data/resume_templates/_common.py`:
+### 5.3 Rewrite
 
-- `esc()` / `ESCAPE_MAP` — LaTeX escaping.
-- `resolve_info()` — normalizes a candidate dict, falling back to
-  `PLACEHOLDER_INFO` so a missing field renders as `[CANDIDATE NAME]` etc.
-  rather than someone's real details.
-- `render_header()` — builds the `\href`/`\link` header tokens, with `_with_scheme`
-  ensuring bare hosts become absolute URLs.
+`RewriteOutput` contains `ats_score`, `latex_code`, `changes_summary`, and
+`improvements_made`. The graph returns the change metadata in state, but the
+current HTTP rewrite response does not expose `rewrite_changes_summary` or
+`rewrite_improvements_made`.
 
-### 9.3 Discovery and the index coupling
+### 5.4 Provider and usage tracking
 
-`utils/mapping.py:10-15` globs `template_*.py`, parses the trailing integer, and
-builds `template_map`, `assemble_map`, and `format_rules_map` keyed `1..11`.
-`utils/mapping.py` has no DB dependency; `extras/data/resume_templates/seed_templates.py`
-performs the parallel job of seeding the `resume_templates` table (name, version,
-preview image, style metadata) and derives metadata by regex-scanning the source.
+All three agents currently use `ChatGoogleGenerativeAI` through
+`llms/gemini.py`, with structured output supplied by LangChain. Model names,
+temperature, timeout, retries, and token limits come from `config/settings.py`.
+Mistral and NVIDIA clients exist only under `extras/llms/` and are not active
+API dependencies.
 
-> The LaTeX template index and `resume_templates.template_id` must agree. The
-> seed script keys rows by `template_key` (`template_N`) and upserts them; the
-> rewrite path maps the HTTP `template_id` straight into `format_rules_map`
-> / `template_map`. If the two numbering schemes drift, a valid `template_id`
-> can select the wrong template.
+`llms/usage_tracking.py` attaches a LangChain callback to each invocation. It
+captures token usage when supplied by the provider, latency, finish reasons, and
+errors. `_invoke_with_usage` turns recognized truncation finish reasons into
+`TruncatedOutputError`, which the controller maps to HTTP 422. Usage is then
+persisted through `services/credits.py` and `database/operations/ai_usage.py`.
 
-### 9.4 Sidebar pagination
+## 6. LangGraph workflow and state
 
-Templates 2–5 have a two-column sidebar. It used to be a `tabular`, which cannot
-break across pages: once the body outgrew a page, TeX pushed the whole box to
-page 2 and left page 1 blank. The sidebar is now page furniture drawn with
-`eso-pic`:
+`graphs/resume_workflow.py` compiles this graph:
 
-- `\AddToShipoutPictureBG` paints the band/hairline on **every** page;
-- `\AddToShipoutPictureFG*` paints the name + contact block on page 1 only;
-- body text flows in the remaining margin.
-
-`\AtPageLowerLeft` / `\AtPageUpperLeft` position against absolute page
-coordinates, so this is correct on a **single** `pdflatex` pass — which matters
-because `utils/latex_compiler.py` compiles exactly once. A TikZ
-`remember picture` anchor would need two passes and render blank the first time.
-
-### 9.5 Candidate identity extraction
-
-`utils/candidate_info.py` lifts `fullname`, `email`, `phone`, `location`, and
-`links` from the first lines of the extracted resume text using tuned regexes
-and heuristics (`_name_is_plausible`, `_TITLE_WORDS`, `_looks_like_date`, …).
-Every field is optional; missing ones are omitted and the template falls back to
-a placeholder. This exists because `/my/profile` stores only `user_id`, and
-because asking the model to copy the header across is unreliable.
-
-### 9.6 Tests
-
-`tests/` compiles all eleven templates on a single `pdflatex` pass and asserts
-mapping/identity/placeholder behaviour, absence of blank pages on a long
-fixture, per-page sidebar furniture, and identity extraction. Tests that need
-`pdflatex` skip when it is absent. `pytest` is not declared in
-`requirements.txt`.
-
----
-
-## 10. PDF pipeline
-
-```mermaid
-flowchart LR
-    Latex[latex_code] --> Compiler["utils/latex_compiler.py<br/>mkdtemp + pdflatex"]
-    Compiler --> Out["temp/output/resumes/resume_ID.pdf + .tex"]
-    Out --> Preview["utils/pdf_preview.py<br/>fitz page 1 -> PNG"]
-    Preview --> Cloud["utils/cloudinary_upload.py<br/>secure_url"]
-    Out --> Store["generated_resumes.pdf_data<br/>(PostgreSQL BYTEA)"]
-    Store --> Serve["GET /generated-rewrites/ID/pdf<br/>Response(bytes)"]
+```text
+START -> analyze -> conditional_node
+                         | scope == 1
+                         +--> END
+                         +--> rewrite -> END (scope != 1)
 ```
 
-- `generate_pdf_from_latex` writes the `.tex` into a fresh `tempfile.mkdtemp()`,
-  runs `pdflatex -interaction=nonstopmode -halt-on-error` with `cwd=temp_dir` and
-  a 120-second timeout, then copies uniquely named `.pdf` and `.tex` files to the
-  system temp dir. Failure raises `RuntimeError` with captured stdout/stderr.
-- `generate_pdf_preview` (`utils/pdf_preview.py:6`) opens the PDF with PyMuPDF
-  (`import fitz`), renders page 1 at 1.5× to a PNG under the system temp dir
-  (`Path(tempfile.gettempdir())/output/resume-previews/`, `:12`).
-- `upload_resume_preview` uploads the PNG under a request-unique `public_id`.
-  `config/cloudinary.py` is imported at module load and configures the SDK from
-  `CLOUDINARY_URL` or the three `CLOUDINARY_*` values.
-- `save_rewrite_result` (`database/operations/resume_flow.py`) persists the
-  compiled bytes in `generated_resumes.pdf_data` in the same transaction as the
-  resume and analysis rows.
+`graphs/agent_states.py` defines a `TypedDict` with optional keys for:
 
-Intermediates now live in the system temp directory (not `Path.cwd()`), so the
-pipeline only needs a writable scratch dir. Durability is split in two: the
-Cloudinary preview URL for the thumbnail, and `generated_resumes.pdf_data` for
-the **PDF bytes themselves** — the compiled file never has to outlive the
-request.
+- input: `data`, `guidelines`, `job_description`, `has_job_description`, `scope`,
+  `resume_format`;
+- compact analysis: `ats_score`, `feedback`, `suggestions`,
+  `job_vs_resume_analysis`, `analysis_match_score`;
+- rewrite: `latex_code`, `rewrite_changes_summary`,
+  `rewrite_improvements_made`;
+- reuse/accounting: `reused_analysis`, `analysis_reused`, `ai_usage`;
+- standalone Deep Match: `deep_match`.
 
----
+The `analyze` node returns a saved `reused_analysis` without calling the analyzer
+when one is supplied. The `rewrite` node always calls the rewrite model. The
+standalone `deep_match` node is called directly by the controller and is not part
+of the compiled graph.
 
-## 11. Data layer
+## 7. Templates, identity, and PDF pipeline
 
-`database/db.py` creates the engine from `settings.DATABASE_URL` with
-`echo=True` (logs every statement) and no pool tuning. Repositories use raw
-SQLAlchemy `text()` statements, not the ORM.
+### 7.1 Template subsystem
 
-`database/migrations/create_tables.py::create_all_tables()` fans out to 16 DDL
-functions in `database/migrations/schema_tables/schema_tables.py`, then runs the
-idempotent `alter_generated_resumes_add_pdf_data()`
-(`ALTER TABLE generated_resumes ADD COLUMN IF NOT EXISTS pdf_data BYTEA`) so an
-existing database picks up the PDF column. There is no migration framework and
-no auto-run on startup — run it once manually against each database.
+`utils/mapping.py` discovers `data/resume_templates/template_*.py` and builds
+three dictionaries keyed by the numeric suffix (`1` through `11`):
 
-| Table | Purpose |
-|---|---|
-| `users` | Accounts (`user_id`, name, email, password hash) |
-| `auth_sessions` | Refresh-token sessions (hashed token, expiry, revocation) |
-| `resumes` | Uploaded resume text + filename |
-| `candidate_profiles` | Parsed profile snapshots (largely unused today) |
-| `job_descriptions` | Saved JDs (mostly reserved) |
-| `resume_templates` | Template catalog for the picker |
-| `llm_models` | Provider/model registry, upserted at import |
-| `resume_analysis` | One row per analysis run |
-| `resume_analysis_scores` | Per-dimension scores |
-| `analysis_feedback_items` | Structured Problem/Why/Fix items |
-| `analysis_runs` | Run-level tracing |
-| `workflow_steps` | Per-node tracing |
-| `llm_requests` | Token/latency/cost bookkeeping |
-| `prompt_versions` | Prompt versioning |
-| `resume_version` | Links source resume → generated resume + score |
-| `generated_resumes` | Rewrite output (latex, preview URL, compiled PDF `pdf_data`) |
+- `template_map`: full prompt skeleton;
+- `format_rules_map`: model output rules;
+- `assemble_map`: final LaTeX assembly function.
 
-**The DDL is PostgreSQL-specific.** It uses `BIGINT GENERATED ALWAYS AS
-IDENTITY`, `JSONB`, `TIMESTAMPTZ`, and `INET`, plus `ON CONFLICT (...)` upserts
-and a `LATERAL` join in `get_rewrite_history`. The default
-`DATABASE_URL = "sqlite:///resume_agent.db"` in `config/settings.py:14` therefore
-does **not** match the schema — the app is built for Postgres.
+Each template exposes `format`, `format_rules`, `BODY_MARK`, and
+`assemble(model_output, info=None)`. The model is asked to rewrite only the body;
+assembly discards the model's preamble/header and reattaches the locked template
+with a freshly rendered header.
 
-> `generated_resumes.pdf_storage_key` remains in the schema but is legacy/unused.
-> The compiled PDF is stored in `generated_resumes.pdf_data` and served straight
-> from the database ([§12](#12-runtime-infrastructure-assumptions)).
+Shared identity and escaping logic lives in `data/resume_templates/_common.py`:
 
----
+- `esc`/`fill` handle LaTeX escaping and token substitution;
+- `resolve_info` normalizes optional candidate fields and supplies visible
+  placeholders when information is missing;
+- `render_header` builds email, phone, location, and link markup.
 
-## 12. Runtime infrastructure assumptions
+`utils/candidate_info.py` performs best-effort regex extraction from the first
+lines of the original resume text. It does not use the account profile for
+identity, and missing fields degrade to placeholders rather than another user's
+details.
 
-The architecture quietly assumes a **long-lived, stateful host**. These are not
-bugs in the local design, but they are the constraints any deployment must
-honour:
+Templates 2–5 use `eso-pic` page furniture for sidebar backgrounds/rules so the
+sidebar can continue across pages. The production compiler makes one
+`pdflatex` pass; tests explicitly guard this single-pass behavior.
 
-- **A TeX toolchain on `PATH`.** `utils/latex_compiler.py` shells out to
-  `pdflatex`; without TeX Live/MiKTeX the rewrite path raises. The PyPI package
-  named `pdflatex` in `requirements.txt:9` is a Python wrapper, not the engine.
-- **A writable scratch directory.** The compiler and previewer write
-  intermediates to the system temp dir (`tempfile.gettempdir()/output/...`).
-  Serving no longer depends on disk: the compiled PDF is persisted in
-  `generated_resumes.pdf_data`, so an ephemeral, per-invocation filesystem is
-  fine.
-- **A migrated PostgreSQL instance reachable at import time.** The engine and
-  the `llm_models` upsert run at import.
-- **Unbounded request duration.** A rewrite chains two LLM calls, a `pdflatex`
-  run, a rasterization, and an upload, all synchronously inside one request.
-- **Dependencies.** `requirements.txt` now declares the runtime set
-  (`SQLAlchemy`, `PyMuPDF`/`fitz`, `python-multipart`, `email-validator`, ...).
-  `ttkbootstrap` and the Mistral/NVIDIA clients are marked Optional because only
-  the relocated CLI/harness (`extras/`) uses them.
+The database catalog and filesystem template index are separate. The seeder uses
+`template_key` values such as `template_1`, while the rewrite route uses the
+numeric `template_id` directly against `template_map`. The seeder does not assign
+the numeric primary key, so deployments must ensure the database IDs and file
+indices stay aligned.
 
-Consequently a serverless deployment still needs a TeX binary, a writable temp
-dir, and enough time for two LLM calls plus `pdflatex`. Persistent state is no
-longer the blocker: the external database holds the resume rows and the compiled
-PDF (`pdf_data`), so the ephemeral, per-instance filesystem only ever holds
-scratch files for the duration of a request. The analysis-only endpoints remain
-closest to serverless-compatible once the database is externalized. A detailed
-deployment assessment is maintained separately.
+### 7.2 PDF and preview pipeline
 
----
+`utils/latex_compiler.py`:
 
-## 13. Configuration
+- creates a fresh temporary directory;
+- writes the assembled `.tex` file;
+- runs `pdflatex -interaction=nonstopmode -halt-on-error` with a 120-second
+  timeout;
+- copies uniquely named PDF and TeX artifacts to the system temp directory; and
+- removes the fresh build directory in `finally`.
 
-`config/settings.py` centralizes configuration with `pydantic-settings`,
-reading `backend/.env`. Keys: `GOOGLE_API_KEY`, `MISTRAL_API_KEY`,
-`NVIDIA_API_KEY`, `DATABASE_URL`, `JWT_SECRET_KEY`, `JWT_ALGORITHM`,
-`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`, `JWT_REFRESH_TOKEN_EXPIRE_DAYS`, and the
-Cloudinary settings `CLOUDINARY_URL` (preferred), `CLOUDINARY_CLOUD_NAME`,
-`CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
+`utils/pdf_preview.py` uses PyMuPDF (`fitz`) to render page one at 1.5× to a PNG.
+`utils/cloudinary_upload.py` uploads that PNG under a request-unique public ID.
+The route removes temporary upload, PDF, TeX, and preview files in `finally`.
 
-`Settings` mirrors the LLM/JWT keys and `CLOUDINARY_URL` into `os.environ` so
-LangChain and the Cloudinary SDK pick them up. `config/cloudinary.py` configures
-the SDK from those settings, and `.env.example` documents all of them.
+The compiled PDF bytes are persisted in PostgreSQL; the preview URL is persisted
+in `generated_resumes.preview_img_url`. A host therefore needs a `pdflatex`
+binary and writable temp storage for rewrite requests, but the durable PDF does
+not depend on a particular container filesystem.
 
-CORS is configured in `app.py:18-30` from `CORS_ORIGINS` (comma-separated). With
-`allow_credentials=True`, an explicit origin list is required; `*` will not
-work.
+## 8. Persistence and schema
 
-The SPA is served by an unconditional
-`app.mount("/", StaticFiles(directory="frontend/dist", html=True))`
-(`app.py:39`). The mount path is relative to the process CWD, and
-`frontend/` is git-ignored (`.gitignore:60`), so a deployment must arrange for
-`frontend/dist` to exist.
+`database/db.py` creates one lazy SQLAlchemy engine from `DATABASE_URL`.
+Repositories use raw `sqlalchemy.text()` statements and explicit transactions;
+there is no ORM models layer for database rows.
 
----
+`database/migrations/create_tables.py::create_all_tables()` makes 23 DDL calls:
+20 table-creation functions, two idempotent `ALTER` operations, and one credit
+wallet trigger setup. It is not run automatically by `app.py`; run it explicitly
+against each environment. The schema uses PostgreSQL features such as `IDENTITY`,
+`JSONB`, `TIMESTAMPTZ`, `INET`, `LATERAL`, and PL/pgSQL triggers, so the default
+`sqlite:///resume_agent.db` setting is not a compatible schema target.
 
-## 14. Cross-cutting concerns and known gaps
+### Tables
 
-- **Error handling is uneven.** `analyze_resume` swallows all exceptions and
-  returns a shape that differs from the documented one
-  (`api/controllers/resume.py:22`); `rewrite_resume` re-raises. Auth controllers
-  catch broadly and return `{success: False}` messages rather than raising
-  `HTTPException`.
-- **Refresh flow is routed.** `/auth/refresh` and `/auth/logout` are implemented;
-  the frontend axios interceptor retries a 401 once after a refresh.
-- **Dead code (now in `extras/`).** `extras/data/format.py` still holds a legacy
-  `assemble(model_output)` with baked-in identity and is imported nowhere.
-  `extras/database/operations/candidate_profile.py` is an empty stub and
-  `extras/database/migrations/schema_tables/v2/` is a commented-out schema.
-- **Unimplemented API.** `GET /resumes` has no route.
-- **Undeclared runtime dependency.** `PyMuPDF` (`fitz`).
-- **Noisy engine.** `create_engine(..., echo=True)` logs all SQL.
-- **`services/` and `prompts/`** were reserved-but-empty; their `__init__.py`
-  files now live in `extras/`.
-- **Frontend lint.** Two pre-existing `react-refresh/only-export-components`
-  errors (`AuthContext`, `ThemeContext`).
+| Group | Tables | Current use |
+|---|---|---|
+| Accounts and access | `users`, `auth_sessions`, `auth_otps` | Registration, email verification, login sessions, refresh rotation, password reset. |
+| Credits and usage | `credit_wallets`, `credit_transactions`, `ai_usage_events` | Wallet cache, append-only reservation/release ledger, and model usage/cost events. |
+| Resume data | `resumes`, `resume_analysis`, `generated_resumes` | Source text, compact analysis, LaTeX/PDF/preview output. |
+| Reference data | `resume_templates`, `llm_models` | Template picker and provider/model registry. |
+| Reserved or tracing schema | `candidate_profiles`, `job_descriptions`, `prompt_versions`, `analysis_runs`, `workflow_steps`, `llm_requests`, `resume_analysis_scores`, `analysis_feedback_items`, `resume_version` | Tables exist, but the current Analyze/Deep Match/Rewrite paths do not populate them. |
 
----
+The compact `resume_analysis` row stores only the five public analysis values
+plus resume/model/run references. The richer score and feedback-item tables are
+available for a future structured-analysis implementation but are not written by
+the current nodes.
 
-## 15. Module reference
+`get_analysis_history` returns resume ID, filename, timestamps, and compact
+analysis fields, but not `analysis_id`. `get_rewrite_history` joins the latest
+analysis for a source resume through a `LATERAL` subquery; it does not store an
+explicit generated-to-analysis foreign key, so multiple analyses for one source
+can make the displayed analysis ambiguous.
+
+## 9. Authentication, credits, and accounting
+
+### Authentication
+
+`api/controllers/auth.py` implements:
+
+- Argon2 password hashing through `pwdlib`;
+- normalized email addresses and password length checks;
+- numeric OTP generation, HMAC-hashed OTP storage, expiry, attempt limits, and
+  resend cooldowns;
+- access and refresh JWTs with `sub`, `type`, and `exp` claims;
+- SHA-256-hashed refresh tokens in `auth_sessions`;
+- refresh-token rotation and revocation; and
+- an owner/existence check in the bearer guard.
+
+Development email fallback can log OTPs when SMTP is not configured; production
+requires actual email delivery. Secrets must be supplied through environment
+configuration, not committed to the repository.
+
+### Credits and usage
+
+Every Analyze, Deep Match, and Rewrite route reserves an operation before doing
+work. The default entitlement is `unlimited`, so those accounts reserve zero
+credits and are never blocked. Metered accounts are checked against their wallet
+and charged through an append-only ledger. Route exception handlers normally
+release the reservation; the upload-validation edge case is listed below.
+
+`services/credits.py::commit_operation` writes one `ai_usage_events` row per
+reported model invocation, including token counts, latency, retry/failure fields,
+truncation, status, and optional estimated cost. A reused analysis produces a
+zero-token `reused` event. Cost estimation is disabled unless both Gemini rate
+settings are configured.
+
+## 10. Configuration and deployment assumptions
+
+Key settings in `config/settings.py` include:
+
+- `DATABASE_URL`, `DB_ECHO`;
+- `JWT_SECRET_KEY`, `JWT_ALGORITHM`, access/refresh expiry;
+- SMTP and OTP settings;
+- `GOOGLE_API_KEY` and the three AI model/token/timeout/retry settings;
+- Cloudinary URL or its component credentials;
+- CORS origins and `APP_ENV`;
+- credit costs, default entitlement/balance, and optional Gemini cost rates.
+
+`.env.example` documents the expected variables. `Dockerfile.vercel` installs
+Python dependencies and TeX Live packages and starts Uvicorn; `vercel.json`
+routes traffic to that container service. A deployment still needs:
+
+1. a reachable, migrated PostgreSQL database;
+2. a non-empty JWT secret and appropriate OTP/SMTP configuration;
+3. Gemini credentials for AI operations;
+4. Cloudinary credentials for rewrite previews;
+5. `pdflatex` and writable temporary storage for rewrites; and
+6. a built frontend directory if the API process should serve the SPA.
+
+## 11. Tests and verification coverage
+
+The tracked tests are:
+
+- `tests/test_templates.py`: mapping, per-call identity, placeholder behavior,
+  candidate extraction, single-pass compilation, page count/blank-page checks,
+  and sidebar furniture checks for all templates. Tests requiring `pdflatex`
+  skip when the binary is unavailable.
+- `tests/test_resume_flow.py`: rewrite response IDs/URLs, unique preview IDs,
+  no persistence after compile failure, exact generated-PDF lookup, preview
+  upload options, and LaTeX timeout handling.
+- `tests/conftest.py`: sets a test-only JWT secret and import paths.
+
+There are no tracked tests for analyzer quality, Deep Match output, PDF
+extraction/OCR failures, authentication/OTP flows, credit ledger correctness,
+usage callbacks, or end-to-end PostgreSQL persistence. `pytest` is not enabled in
+`requirements.txt` (it is only a commented development dependency).
+
+## 12. Current gaps and risks
+
+These are code-derived observations, not assumptions about a deployed
+environment:
+
+1. **Rewrite analysis can be internally inconsistent.** `graphs/nodes.py:182-188`
+   takes the maximum of the original and rewritten ATS scores but leaves the
+   original feedback, suggestions, and JD match in state. The response can thus
+   describe one resume version while the PDF contains another.
+2. **Deep Match is not reusable history.** Its detailed result is not persisted,
+   and `/analysis-history` omits `analysis_id`, making the reuse flow harder for
+   clients to drive from history (`database/operations/resume_analysis.py:113-139`).
+3. **The fast analyzer is intentionally shallow.** It returns prose plus two
+   scores, while the detailed dimensions and keyword classifications exist only
+   in the opt-in Deep Match path.
+4. **No-JD and zero-match semantics are conflated.** The current prompt and
+   schema use `analysis_match_score=0` when no JD was supplied.
+5. **PDF ingestion is text-only and unbounded.** There is no OCR fallback, file
+   size/page limit, or content-based PDF validation; uploads are read fully into
+   memory.
+6. **Reservation cleanup has an edge case.** Analyze and Rewrite reserve credits
+   before `_save_upload_to_temp_pdf` enters their `try` blocks
+   (`api/routes/resume.py:114-116` and `:202-210`), so an upload validation error
+   can bypass the normal release path.
+7. **Failed model usage can be lost.** The callback collects errors, but route
+   exception handlers call `_release_failed` without the collected usage, and
+   `_invoke_with_usage` raises before returning that usage to the route.
+8. **The experimental harnesses are stale.** `extras/main.py` omits required
+   graph state such as `scope`, and `extras/local_workflow.py` expects older
+   `ResumeAgent` return values and nested analyzer fields.
+9. **Template and history relationships need stronger keys.** Filesystem template
+   numbers, database template IDs, and the latest-analysis lateral join are not
+   explicit foreign-key relationships.
+10. **LaTeX is generated from untrusted/model-influenced content.** Assembly
+    escapes extracted identity fields, but the model-written body is not
+    deterministically constrained here. Compilation should remain isolated and
+    should add allowed-macro/content validation and resource limits.
+
+## 13. How to improve resume analysis
+
+The highest-value improvements are correctness and provenance improvements
+first, then richer scoring, then ingestion and developer experience.
+
+### P0 — Make analysis a versioned, structured result
+
+Introduce a versioned Pydantic result containing:
+
+- overall ATS/readiness score;
+- separate dimension scores (parseability, JD alignment, technical evidence,
+  impact, clarity/credibility);
+- structured issues with `category`, `priority`, `problem`, `why`, `fix`, and
+  `evidence` fields;
+- keyword entries with `term`, `status`, `requiredness`, and evidence references;
+- `has_job_description`, model name, prompt version, and analysis version.
+
+Keep a compact HTTP projection for the fast path if needed, but persist the full
+result. Use the existing `resume_analysis_scores` and
+`analysis_feedback_items` tables or a JSONB result column rather than leaving
+that schema unused.
+
+### P0 — Make Rewrite evaluate the same artifact it returns
+
+Do not use `max(original_score, rewritten_score)` as a substitute for analysis
+of the rewritten resume. Either:
+
+- run a post-rewrite analysis on the extracted text of the generated PDF and
+  return that analysis with explicit `original_*` and `rewritten_*` fields; or
+- clearly label the current score as the original score and do not present it as
+  the rewritten resume's score.
+
+Recompute JD alignment and feedback for the same version, and persist the
+relationship between source analysis, rewrite, and post-rewrite evaluation.
+
+### P0 — Persist Deep Match and expose stable IDs
+
+Save the detailed Deep Match result with its source resume, optional source
+analysis, JD hash/text, model, and prompt version. Return a new `analysis_id` for
+an uploaded-only Deep Match too. Add `analysis_id` to `/analysis-history` and use
+an explicit analysis ID in rewrite-history joins instead of “latest analysis for
+this resume.”
+
+### P1 — Add evidence and deterministic checks around the LLM
+
+The LLM should explain and prioritize findings, while deterministic code should
+check the facts that can be checked cheaply:
+
+- extract JD requirements and preferred terms with required/preferred weighting;
+- normalize technology synonyms (for example, `JS`/`JavaScript`) without
+  conflating distinct technologies;
+- classify terms as demonstrated, weakly demonstrated, missing, or unsupported;
+- attach exact resume snippets, page/section offsets, or bullet IDs as evidence;
+- validate score ranges, issue priorities, keyword categories, and no-JD behavior
+  in Pydantic and route tests; and
+- flag unsupported recommendations instead of allowing the model to invent
+  metrics or technologies.
+
+### P1 — Improve PDF extraction and scoring calibration
+
+Add an OCR fallback for scanned PDFs, layout-aware text extraction, and explicit
+extraction-quality metadata. Build a small labeled evaluation set with human
+ratings for ATS parseability, role fit, technical evidence, and impact. Measure
+score correlation, citation precision, false positives, and rewrite factuality;
+calibrate the rubric against that set rather than tuning only prompt wording.
+
+Consider making `analysis_match_score` nullable when no JD was supplied, so “not
+assessed” is distinguishable from a real zero match. Version that API change.
+
+### P2 — Improve reliability and operability
+
+- Put upload validation inside the reservation `try/finally` so every reservation
+  is released exactly once.
+- Persist failed invocation usage and make retry/attempt accounting reflect
+  provider retries.
+- Add upload size/page limits and content validation.
+- Run LaTeX in an isolated, resource-limited environment with no unnecessary
+  shell access and validate allowed macros before compilation.
+- Repair or explicitly deprecate the two `extras/` harnesses so they cannot drift
+  silently from production contracts.
+- Add analyzer, Deep Match, auth, credit, usage, and PostgreSQL integration tests.
+- Consider asynchronous rewrite jobs because a rewrite currently chains two LLM
+  calls, compilation, rasterization, upload, and database writes in one request.
+
+A practical implementation order is: **structured schema + tests → rewrite score
+consistency → Deep Match persistence → evidence/OCR → calibrated scoring and
+async reliability work**.
+
+## 14. Module reference
 
 | Path | Responsibility |
 |---|---|
-| `app.py` | FastAPI app, CORS, router registration, static SPA mount |
-| `extras/main.py` | CLI: file dialog → workflow → print/compile (relocated) |
-| `extras/local_workflow.py` | Single-file experimental copy of the graph (relocated) |
-| `config/settings.py` | Centralized typed settings |
-| `config/cloudinary.py` | Cloudinary SDK config from centralized settings |
-| `database/operations/resume_flow.py` | atomic analyze/rewrite persistence |
-| `api/routes/auth.py` | `/add/user`, `/login/user`, `/my/profile` |
-| `api/routes/resume.py` | resume analysis/rewrite/templates/PDF/history routes |
-| `api/controllers/auth.py` | registration, login, JWT guard, refresh, logout |
-| `api/controllers/resume.py` | workflow orchestration for analyze/rewrite |
-| `graphs/agent_states.py` | `agentState` TypedDict |
-| `graphs/nodes.py` | `ResumeAgent`, `analyze`, `rewrite`, `conditional_node` |
-| `graphs/resume_workflow.py` | compiled StateGraph |
-| `agents/analyzer_agent.py` | analyzer model + `analyzer_model_id` |
-| `agents/resume_rewrite_agent.py` | rewrite model + `rewrite_model_id` |
-| `llms/gemini.py` | Gemini provider client |
-| `extras/llms/mistral.py`, `extras/llms/nvidia.py` | alternate provider clients (unused, relocated) |
-| `models/classes.py` | `BaseLLM` registration into `llm_models` |
-| `models/structured_outputs.py` | analyzer/rewrite Pydantic schemas |
-| `extras/models/schemas/auth.py` | unused API auth schemas (relocated) |
-| `data/guidelines.py` | analysis/ATS guidelines text |
-| `extras/data/format.py` | legacy dead template (relocated) |
-| `data/resume_templates/template_1..11.py` | LaTeX templates |
-| `data/resume_templates/_common.py` | escaping, header rendering, placeholders |
-| `extras/data/resume_templates/seed_templates.py` | seeds `resume_templates` (relocated) |
-| `utils/mapping.py` | auto-discovery of templates |
-| `utils/candidate_info.py` | identity extraction from resume text |
-| `utils/latex_compiler.py` | LaTeX → PDF via `pdflatex` (temp-dir output) |
-| `utils/pdf_preview.py` | PDF page 1 → PNG via PyMuPDF (temp-dir output) |
-| `utils/cloudinary_upload.py` | preview upload |
-| `utils/pdf_read.py` | PDF text extraction (+ CLI dialog) |
-| `utils/jwt.py` | access/refresh token minting |
-| `utils/token_hash.py` | SHA-256 refresh-token hashing |
-| `database/db.py` | SQLAlchemy engine |
-| `database/migrations/create_tables.py` | `create_all_tables()` |
-| `database/migrations/schema_tables/schema_tables.py` | 16-table DDL + `pdf_data` ALTER |
-| `database/operations/*.py` | repositories |
-| `tests/` | template compilation + identity tests |
+| `app.py` | FastAPI app, CORS, health routes, router registration, optional SPA mount. |
+| `api/routes/auth.py` | Auth request models, bearer dependency, auth/profile routes and aliases. |
+| `api/routes/resume.py` | Upload handling, Analyze/Deep Match/Rewrite routes, history, templates, PDF downloads, credit boundaries. |
+| `api/controllers/auth.py` | Registration, OTP, login, JWT guard, refresh/logout, password reset. |
+| `api/controllers/resume.py` | Prompt selection, graph invocation, Deep Match invocation, HTTP error mapping. |
+| `graphs/agent_states.py` | Workflow state schema. |
+| `graphs/nodes.py` | Analyze, Deep Match, Rewrite, routing, prompt construction, usage/truncation handling. |
+| `graphs/resume_workflow.py` | Compiled Analyze/Rewrite StateGraph. |
+| `agents/*_agent.py` | Lazy structured Gemini model wrappers for Analyze, Deep Match, and Rewrite. |
+| `llms/gemini.py` | Cached Gemini clients and model registry lookup. |
+| `llms/usage_tracking.py` | Token/latency/finish/error callback and usage dictionaries. |
+| `models/structured_outputs.py` | Compact Analyze, Deep Match, Rewrite, and credit entitlement schemas. |
+| `data/compact_guidelines.py` | Fast Analyze and Rewrite rules. |
+| `data/guidelines.py` | Full Deep Match review rubric. |
+| `data/resume_templates/` | Eleven locked LaTeX templates and shared identity/header helpers. |
+| `utils/mapping.py` | Filesystem template discovery and maps. |
+| `utils/candidate_info.py` | Best-effort candidate identity extraction. |
+| `utils/pdf_read.py` | `pypdf` text extraction. |
+| `utils/latex_compiler.py` | Isolated `pdflatex` subprocess and artifact handling. |
+| `utils/pdf_preview.py` | PyMuPDF page-one PNG rendering. |
+| `utils/cloudinary_upload.py` | Preview upload and cleanup. |
+| `database/db.py` | Lazy SQLAlchemy engine. |
+| `database/migrations/` | Manual PostgreSQL schema creation and idempotent alterations. |
+| `database/operations/` | Raw-SQL repositories for auth, resumes, analyses, generated output, templates, credits, and usage. |
+| `services/credits.py` | Reservation, release, commit, and account-credit facade. |
+| `tests/` | Template and rewrite-route regression tests. |
+| `extras/` | Legacy CLI/GUI experiments, seeding, alternate providers, and dead code; not in the API import closure. |
